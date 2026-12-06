@@ -1554,6 +1554,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		}
         if (!captureSharedUserStorageShutdown().cleanupPermitted()) {
             getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
+            new com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle(this).shutdown(startedNanos);
             return;
         }
 		try {

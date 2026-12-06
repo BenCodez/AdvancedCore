@@ -65,6 +65,9 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     private final java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> asynchronousOwnerClose =
             new java.util.concurrent.atomic.AtomicReference<>();
 
+    private final FullInventoryHandler shutdownInventory;
+    private boolean overflowPrepared;
+
     public BukkitRuntimePlatform(AdvancedCorePlugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         rewardHandler = plugin.getRewardHandler();
@@ -76,6 +79,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         TimeChecker checker = plugin.getTimeChecker();
         if (checker != null) addExecutor(owners, checker.getTimer());
         FullInventoryHandler inventory = plugin.getFullInventoryHandler();
+        shutdownInventory = inventory;
         if (inventory != null) addExecutor(owners, inventory.getTimer());
         if (plugin.getPermissionHandler() != null) addExecutor(owners, plugin.getPermissionHandler().getTimer());
         if (rewardHandler != null) addExecutor(owners, rewardHandler.getDelayedTimer());
@@ -94,6 +98,15 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     private static void addExecutor(IdentityHashMap<ScheduledExecutorService, Boolean> owners,
             ScheduledExecutorService executor) {
         if (executor != null) owners.put(executor, Boolean.TRUE);
+    }
+
+    @Override public synchronized void prepareOverflowShutdown() {
+        if (overflowPrepared) return;
+        overflowPrepared = true;
+        inventoryPersistence = shutdownInventory == null ? CompletableFuture.completedStage(null)
+                : shutdownInventory.prepareShutdownAsync(persistenceWorker);
+        finalPublicationOrder = inventoryPersistence;
+        observePersistence("full inventory snapshot", inventoryPersistence);
     }
 
     @Override public ProducerShutdown producerShutdown() {
@@ -122,11 +135,8 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         if (!producerShutdown().cleanupPermitted()) return List.of();
         return List.of(
                 new Cleanup("full inventory handler", () -> {
-                    inventoryPersistence = finalPersistence("full inventory snapshot", executor -> {
-                        FullInventoryHandler handler = plugin.getFullInventoryHandler();
-                        return handler == null ? CompletableFuture.completedFuture(null)
-                                : Objects.requireNonNull(handler.shutdownAsync(executor), "inventory persistence");
-                    });
+                    prepareOverflowShutdown();
+                    if (shutdownInventory != null) shutdownInventory.shutdownAsync(persistenceWorker);
                 }),
                 new Cleanup("Javascript engine", () -> {
                     if (plugin.getOptions() != null && plugin.getOptions().isJavascriptEngineEnabled()) {

@@ -54,6 +54,7 @@ public class FullInventoryHandler {
 	private final ConcurrentHashMap<String, CompletableFuture<Void>> replayOverflowCompletions = new ConcurrentHashMap<>();
 
 	private final AdvancedCorePlugin plugin;
+	private boolean shutdownFileRequired;
 	private final ReentrantReadWriteLock deliveryLock = new ReentrantReadWriteLock(true);
 	private final AtomicBoolean shuttingDown = new AtomicBoolean();
 	private final java.util.concurrent.atomic.AtomicReference<CompletionStage<Void>> shutdownPersistence =
@@ -63,6 +64,7 @@ public class FullInventoryHandler {
 	private ScheduledExecutorService timer;
 
 	private ScheduledFuture<?> checkTask;
+	private boolean normalShutdownStarted;
 
 	@Getter
 	private final ConcurrentHashMap<UUID, Long> lastMessageTime = new ConcurrentHashMap<>();
@@ -174,10 +176,13 @@ public class FullInventoryHandler {
 			if (!deliveryClaimed.compareAndSet(false, true)) return;
 			boolean replayDeliveryLocked = false;
 			try {
-				if (completion != null) {
-					deliveryLock.readLock().lock();
-					replayDeliveryLocked = true;
-				}
+				boolean entered = deliveryLock.getReadHoldCount() != 0;
+				if (shuttingDown.get() && !entered) throw AdvancedCoreUser.replayActionNotStarted(
+						"Full-inventory handler is shutting down before item delivery");
+				deliveryLock.readLock().lock();
+				replayDeliveryLocked = true;
+				if (shuttingDown.get() && !entered) throw AdvancedCoreUser.replayActionNotStarted(
+						"Full-inventory handler shut down before queued item delivery began");
 				if (completion != null) validateReplayDeliveryTarget(player, deliveryPlayerId, eligibility != null);
 				// Check only before the initial mutation. Retained overflow is already
 				// committed and must remain deliverable if eligibility later changes.
@@ -281,7 +286,7 @@ public class FullInventoryHandler {
 				TimeUnit.SECONDS);
 	}
 
-	public synchronized void shutdown() {
+	public void shutdown() {
 		// Reuse the same final publication for legacy and asynchronous shutdown.
 		// A second shutdown must not retire a worker needed by an earlier save.
 		shutdownAsync(Runnable::run).whenComplete((ignored, failure) -> {
@@ -296,40 +301,52 @@ public class FullInventoryHandler {
 	 * acknowledge replay overflow and must keep storage retirement ordered behind it.
 	 */
 	public CompletionStage<Void> shutdownAsync(Executor persistenceExecutor) {
-		CompletableFuture<Void> completion = new CompletableFuture<>();
-		// Keep one shared observation stage; each CompletableFuture view is isolated.
-		CompletionStage<Void> observation = completion.minimalCompletionStage();
-		if (!shutdownPersistence.compareAndSet(null, observation)) return shutdownPersistence.get();
-		shuttingDown.set(true);
-		ScheduledFuture<?> task = checkTask;
+		if (deliveryLock.getReadHoldCount() != 0) return CompletableFuture.failedStage(
+				new IllegalStateException("Cannot shut down overflow inside item delivery"));
+		CompletionStage<Void> observation = prepareShutdownAsync(persistenceExecutor);
+		final ScheduledFuture<?> task;
+		final ScheduledExecutorService owner;
+		synchronized (this) {
+			if (normalShutdownStarted) return observation;
+			normalShutdownStarted = true;
+			task = checkTask;
+			owner = timer;
+		}
 		if (task != null) task.cancel(false);
-		// Reject new timer work immediately, but drain already accepted continuations.
-		if (timer != null) timer.shutdown();
-		ServerData serverData = plugin.getServerDataFile();
-		if (!plugin.isLoadServerData() && (serverData == null || serverData.getData() == null)) {
-			// No native file was loaded. Still fence delivery and retire its timer,
-			// but do not snapshot or acknowledge any unpublished replay overflow.
-			if (timer != null) timer.shutdownNow();
-			completion.complete(null);
-			return observation;
+		if (owner != null) owner.shutdown();
+		observation.whenComplete((ignored, failure) -> {
+			if (owner != null) owner.shutdownNow();
+		});
+		return observation;
+	}
+
+	/**
+	 * Seals fresh delivery and publishes entered delivery remainders without retiring
+	 * timers needed by accepted continuations. The caller retains the file owner.
+	 */
+	public CompletionStage<Void> prepareShutdownAsync(Executor persistenceExecutor) {
+		if (deliveryLock.getReadHoldCount() != 0) return CompletableFuture.failedStage(
+				new IllegalStateException("Cannot prepare overflow shutdown inside item delivery"));
+		CompletableFuture<Void> completion = new CompletableFuture<>();
+		CompletionStage<Void> observation = completion.minimalCompletionStage();
+		final ServerData serverData;
+		synchronized (shutdownPersistence) {
+			if (shutdownPersistence.get() != null) return shutdownPersistence.get();
+			serverData = plugin.getServerDataFile();
+			shutdownFileRequired = plugin.isLoadServerData();
+			shuttingDown.set(true);
+			shutdownPersistence.set(observation);
 		}
 		try {
 			persistenceExecutor.execute(() -> {
 				try {
 					finalSnapshot(serverData, false, persistenceExecutor).whenComplete((ignored, failure) -> {
-						if (timer != null) timer.shutdownNow();
 						if (failure == null) completion.complete(null);
 						else completion.completeExceptionally(failure);
 					});
-				} catch (Throwable failure) {
-					if (timer != null) timer.shutdownNow();
-					completion.completeExceptionally(failure);
-				}
+				} catch (Throwable failure) { completion.completeExceptionally(failure); }
 			});
-		} catch (Throwable failure) {
-			completion.completeExceptionally(failure);
-			if (timer != null) timer.shutdownNow();
-		}
+		} catch (Throwable failure) { completion.completeExceptionally(failure); }
 		return observation;
 	}
 
@@ -377,6 +394,11 @@ public class FullInventoryHandler {
 			if (requireRunning && shuttingDown.get()) return CompletableFuture.failedFuture(
 					new IllegalStateException("Final inventory publication owns pending overflow"));
 			reservations = new HashMap<>(replayOverflowReservations);
+			if (serverData == null || serverData.getData() == null) {
+				if (shuttingDown.get() && !shutdownFileRequired && items.isEmpty() && reservations.isEmpty())
+					return CompletableFuture.completedStage(null);
+				return CompletableFuture.failedStage(new IllegalStateException("Pending overflow has no loaded persistence owner"));
+			}
 			YamlConfiguration snapshot = pendingItemsSnapshot(reservations.values());
 			YamlConfiguration replacement = copySection(snapshot, "FullInventory");
 			reservations.keySet().forEach(id -> overflowPublications.merge(id, 1, Integer::sum));
@@ -634,8 +656,11 @@ public class FullInventoryHandler {
 		if (uuid == null || itemsToAdd == null || itemsToAdd.isEmpty()) {
 			return;
 		}
+		boolean entered = deliveryLock.getReadHoldCount() != 0;
+		if (shuttingDown.get() && !entered) throw new IllegalStateException("Full-inventory handler is shutting down");
 		deliveryLock.readLock().lock();
 		try {
+			if (shuttingDown.get() && !entered) throw new IllegalStateException("Full-inventory handler is shutting down");
 			items.compute(uuid, (key, current) -> {
 				ArrayList<ItemStack> merged = current == null ? new ArrayList<>() : new ArrayList<>(current);
 				for (ItemStack item : itemsToAdd) {
@@ -651,6 +676,7 @@ public class FullInventoryHandler {
 	}
 
 	private void checkOwnedPlayer(Player player) {
+		if (shuttingDown.get()) return;
 		deliveryLock.readLock().lock();
 		try {
 			if (shuttingDown.get()) return;
@@ -679,7 +705,7 @@ public class FullInventoryHandler {
 	private boolean giveItemOwnedPlayer(Player player, ItemStack[] item, String reservationId) {
 		deliveryLock.readLock().lock();
 		try {
-			if (reservationId != null && shuttingDown.get()) {
+			if (deliveryLock.getReadHoldCount() == 1 && shuttingDown.get()) {
 				throw AdvancedCoreUser.replayActionNotStarted(
 						"Full-inventory handler shut down before queued item delivery began");
 			}

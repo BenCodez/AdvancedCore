@@ -631,7 +631,7 @@ class CoreRuntimeTest {
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
 		when(plugin.getFullInventoryHandler()).thenReturn(handler);
 		CompletableFuture<Void> inventoryPersistence = new CompletableFuture<>();
-		when(handler.shutdownAsync(any())).thenReturn(inventoryPersistence);
+		when(handler.prepareShutdownAsync(any())).thenReturn(inventoryPersistence);
 		when(plugin.isLoadUserData()).thenReturn(true);
 		when(plugin.getOptions()).thenReturn(options);
 		when(options.getStorageType()).thenReturn(UserStorage.MYSQL);
@@ -673,7 +673,7 @@ class CoreRuntimeTest {
 				when(plugin.onBeforeStorageShutdown()).thenReturn(hook);
 			}
 			when(plugin.getFullInventoryHandler()).thenReturn(inventory);
-			when(inventory.shutdownAsync(any())).thenReturn(inventoryPersistence);
+			when(inventory.prepareShutdownAsync(any())).thenReturn(inventoryPersistence);
 			when(plugin.isLoadUserData()).thenReturn(true);
 			when(plugin.getLoadedUserManager()).thenReturn(users);
 			when(users.getDataManager()).thenReturn(manager);
@@ -973,7 +973,7 @@ class CoreRuntimeTest {
 		when(plugin.getPermissionHandler()).thenReturn(permissions);
 		when(plugin.getServerDataFile()).thenReturn(data);
 		when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getLogger("test"));
-		when(inventory.shutdownAsync(any())).thenReturn(inventorySave);
+		when(inventory.prepareShutdownAsync(any())).thenReturn(inventorySave);
 		when(permissions.shutDownAsync(any())).thenReturn(permissionSave);
 		CountDownLatch admitted = new CountDownLatch(1);
 		when(data.mutateFinalData(any())).thenAnswer(call -> { admitted.countDown(); return timestampSave; });

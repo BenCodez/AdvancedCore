@@ -160,6 +160,32 @@ class NativeServerDataAdmissionTest {
         successor.awaitRelease();
     }
 
+    @Test void actualIncompleteDisableStillPreparesOverflowWithoutConsumerTeardown() throws Exception {
+        Fixture fixture = fixture();
+        ServerData owner = new ServerData(fixture.plugin); owner.setup();
+        when(fixture.plugin.getServerDataFile()).thenReturn(owner);
+        FullInventoryHandler inventory = new FullInventoryHandler(fixture.plugin);
+        workers.add(inventory.getTimer());
+        when(fixture.plugin.getFullInventoryHandler()).thenReturn(inventory);
+        fixture.plugin.onEnable();
+        var prepared = new CountDownLatch(1);
+        // Observe the real handler/worker publication, not a mocked lifecycle hook.
+        ServerData observed = spy(owner);
+        doAnswer(call -> { call.callRealMethod(); prepared.countDown(); return null; })
+                .when(observed).saveDataChecked();
+        when(fixture.plugin.getServerDataFile()).thenReturn(observed);
+        doReturn(new com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown(
+                new CompletableFuture<>(), false)).when(fixture.plugin).captureSharedUserStorageShutdown();
+        fixture.plugin.onDisable();
+        assertTrue(prepared.await(3, TimeUnit.SECONDS));
+        assertTrue(fixture.plugin.hasServerDataOwnership());
+        assertFalse(inventory.getTimer().isShutdown());
+        verify(fixture.plugin, never()).onBeforeStorageShutdown();
+        verify(fixture.plugin, never()).onUnLoad();
+        fixture.plugin.onDisable();
+        verify(observed, times(1)).saveDataChecked();
+    }
+
     @Test void disabledUninitializedServerDataSkipsAllFinalWritesAndAllowsSameJvmReenable() throws Exception {
         Fixture fixture = fixture();
         when(fixture.plugin.isLoadServerData()).thenReturn(false);

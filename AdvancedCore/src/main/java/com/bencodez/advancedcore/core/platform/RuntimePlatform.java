@@ -22,6 +22,9 @@ public interface RuntimePlatform {
     /** One shared monotonic remaining-time budget, measured from entry into disable. */
     default void beginShutdown(LongSupplier remainingNanos) { }
 
+    /** Independent overflow preparation must run even when producer cleanup is forbidden. */
+    default void prepareOverflowShutdown() { }
+
     record Cleanup(String name, Runnable action) {
         public Cleanup {
             Objects.requireNonNull(name, "name");

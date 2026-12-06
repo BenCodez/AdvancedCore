@@ -39,7 +39,7 @@ class FinalPublicationSequenceTest {
         var timestampSave = new CompletableFuture<Void>();
         var permissionSave = new CompletableFuture<Void>();
         List<String> started = new CopyOnWriteArrayList<>();
-        when(inventory.shutdownAsync(any())).thenAnswer(call -> {
+        when(inventory.prepareShutdownAsync(any())).thenAnswer(call -> {
             call.getArgument(0, Executor.class).execute(() -> started.add("inventory"));
             return inventorySave;
         });

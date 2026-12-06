@@ -51,7 +51,7 @@ class CoreRuntimeAdmittedRetirementTest {
         CompletableFuture<Void> preparation = new CompletableFuture<>();
         FullInventoryHandler inventory = mock(FullInventoryHandler.class);
         when(fixture.plugin.getFullInventoryHandler()).thenReturn(inventory);
-        when(inventory.shutdownAsync(any())).thenReturn(preparation);
+        when(inventory.prepareShutdownAsync(any())).thenReturn(preparation);
         CountDownLatch occupied = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch preparationTimeout = new CountDownLatch(1);

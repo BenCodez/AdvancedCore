@@ -210,7 +210,7 @@ class CoreRuntimeDeadlineTest {
         FullInventoryHandler inventory = mock(FullInventoryHandler.class);
         CompletableFuture<Void> inventoryPersistence = new CompletableFuture<>();
         when(plugin.getFullInventoryHandler()).thenReturn(inventory);
-        when(inventory.shutdownAsync(any())).thenReturn(inventoryPersistence);
+        when(inventory.prepareShutdownAsync(any())).thenReturn(inventoryPersistence);
         MySQL mysql = mock(MySQL.class);
         when(plugin.getNativeUserStorageOwner()).thenReturn(
                 new AdvancedCorePlugin.UserStorageOwner(UserStorage.MYSQL, mysql, null));

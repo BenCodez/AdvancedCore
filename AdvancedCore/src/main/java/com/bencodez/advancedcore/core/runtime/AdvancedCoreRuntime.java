@@ -80,6 +80,7 @@ public final class AdvancedCoreRuntime {
 	public void shutdown(long startedNanos) {
 		shutdownStartedNanos = startedNanos;
 		platform.beginShutdown(this::remainingShutdownNanos);
+        platform.prepareOverflowShutdown();
         var producer = platform.producerShutdown();
         var quiescence = producer.quiescence().toCompletableFuture();
         if (!producer.cleanupPermitted() || !quiescence.isDone() || quiescence.isCompletedExceptionally()) {

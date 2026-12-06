@@ -305,11 +305,12 @@ class SharedUserStorageReloadSafetyTest {
             var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
             try {
                 fixture.reload.plugin.onDisable();
-                assertTrue(lifecycle.constructed().isEmpty(), "pending producer must retain early platform cleanup");
+                assertEquals(1, lifecycle.constructed().size(), "incomplete disable routes independent overflow preparation");
+                verify(lifecycle.constructed().getFirst()).shutdown(org.mockito.ArgumentMatchers.anyLong());
                 assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
                 ticket.complete();
                 fixture.reload.plugin.onDisable();
-                assertTrue(lifecycle.constructed().isEmpty(), "later quiescence cannot authorize late platform cleanup");
+                assertEquals(1, lifecycle.constructed().size(), "later quiescence cannot start another lifecycle pass");
                 assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
                 assertTrue(fixture.runtime.backend().isOpen());
                 assertFalse(fixture.manager.getTimer().isShutdown());
@@ -1203,7 +1204,7 @@ class SharedUserStorageReloadSafetyTest {
             fixture.main.getLast().run();
             operation.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertEquals(0, effects.get());
-            assertEquals(0, lifecycle.constructed().size());
+            assertEquals(1, lifecycle.constructed().size(), "only the initial independent overflow preparation is routed");
         } finally { release.countDown(); worker.join(5000); }
     }
 
@@ -1326,7 +1327,7 @@ class SharedUserStorageReloadSafetyTest {
             assertTrue((boolean) getPrivateField(fixture.plugin, "userStorageShutdownIncomplete"));
             release.countDown();
             operation.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            assertEquals(0, lifecycle.constructed().size());
+            assertEquals(1, lifecycle.constructed().size(), "only the initial independent overflow preparation is routed");
         } finally { release.countDown(); watchdog.interrupt(); watchdog.join(5000); manager.getTimer().shutdownNow(); }
     }
 
@@ -1453,7 +1454,7 @@ class SharedUserStorageReloadSafetyTest {
             fixture.plugin.onDisable();
             assertTrue((boolean) getPrivateField(fixture.plugin, "userStorageShutdownIncomplete"),
                     "running config must retain custody in either registration order");
-            assertEquals(0, lifecycle.constructed().size());
+            assertEquals(1, lifecycle.constructed().size(), "only the initial independent overflow preparation is routed");
             release.countDown();
             caller.join(5000);
             assertFalse(caller.isAlive());
@@ -2124,7 +2125,7 @@ class SharedUserStorageReloadSafetyTest {
             assertRequestFailed(operation.result());
             assertFalse(operation.quiescence().toCompletableFuture().isDone());
             assertTrue((boolean) getPrivateField(fixture.plugin, "userStorageShutdownIncomplete"));
-            assertEquals(0, lifecycle.constructed().size(), "no early cleanup while producer runs");
+            assertEquals(1, lifecycle.constructed().size(), "only independent overflow preparation while producer runs");
             release.countDown();
             worker.join(5000);
             assertFalse(worker.isAlive());
@@ -2134,7 +2135,7 @@ class SharedUserStorageReloadSafetyTest {
             verify(fixture.plugin, never()).onShutdownComplete(any());
             assertEquals(1, fixture.main.size(), "no disabled-owner scheduler handoff");
             assertTrue((boolean) getPrivateField(fixture.plugin, "userStorageShutdownIncomplete"));
-            assertEquals(0, lifecycle.constructed().size());
+            assertEquals(1, lifecycle.constructed().size(), "only the initial independent overflow preparation is routed");
             assertThrows(java.lang.reflect.InvocationTargetException.class, () ->
                     invokePrivate(fixture.plugin, "acquireServerDataOwnership", new Class<?>[0]));
         } finally { release.countDown(); worker.join(5000); }
