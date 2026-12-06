@@ -95,13 +95,14 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	/** Lifecycle admission is independent from consumer replay/checkpoint synchronization. */
 	private final Object lifecycleLock = new Object();
 	private com.bencodez.advancedcore.lifecycle.ServerDataOwnership serverDataOwnership;
-	private boolean advancedCoreShutdownStarted;
+	private volatile boolean advancedCoreShutdownStarted;
 	private boolean advancedCoreEnableStarted;
 	private boolean serverDataStartupRejected;
 
 	/** Native file admission also covers consumer hooks that read ServerData early. */
 	private void acquireServerDataOwnership() {
 		synchronized (lifecycleLock) {
+			if (userStorageShutdownIncomplete) throw new IllegalStateException("User storage shutdown is incomplete; restart required");
 			if (serverDataOwnership != null && !serverDataOwnership.isReleased()) {
 				if (!advancedCoreShutdownStarted) return;
 				throw new IllegalStateException("Previous ServerData shutdown has not finished");
@@ -257,8 +258,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private final Object pendingNativeUserStorageCloseLock = new Object();
 	private final ArrayList<NativeUserStorageClose> pendingNativeUserStorageCloses = new ArrayList<>();
 	/** Coalesces public storage reload requests while a replacement is being prepared. */
-	private Object userStorageReloadLock = new Object();
-	private CompletionStage<Void> userStorageReload;
+	private volatile ReloadAttempt userStorageReloadAttempt;
+	private volatile boolean userStorageShutdownIncomplete;
 	/**
 	 * Storage-backed tab completion cannot enumerate the user provider on the
 	 * Bukkit thread during a shared-storage replacement. Keep at most one
@@ -1444,6 +1445,15 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			if (advancedCoreShutdownStarted || serverDataStartupRejected) return;
 			advancedCoreShutdownStarted = true;
 		}
+		ReloadAttempt reload = userStorageReloadAttempt;
+		if (reload != null) {
+			reload.stop();
+			if (userStorageShutdownIncomplete || !reload.drained.isDone() || reload.preparedOwner) {
+				userStorageShutdownIncomplete = true;
+				getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
+				return;
+			}
+		}
 		try {
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			var presence = playerPresenceService;
@@ -1648,26 +1658,201 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	 * @return completion of the reload, including the shared backend replacement
 	 */
 	public CompletionStage<Void> reloadAdvancedCoreAsync(boolean userStorage) {
-		if (!userStorage || !hasActiveSharedUserRuntime()) {
-			CompletableFuture<Void> completion = new CompletableFuture<>();
-			try {
-				reloadAdvancedCoreNow(userStorage);
-				completion.complete(null);
-			} catch (Throwable failure) { completion.completeExceptionally(failure); }
-			return completion;
-		}
-		synchronized (userStorageReloadLock()) {
-			if (userStorageReload != null && !userStorageReload.toCompletableFuture().isDone()) return userStorageReload;
-			CompletableFuture<Void> completion = new CompletableFuture<>();
-			userStorageReload = completion;
-			try {
-				getBukkitScheduler().runTask(this, () -> beginSharedUserStorageReload(completion));
-			} catch (RuntimeException | Error failure) {
-				completion.completeExceptionally(failure);
-				userStorageReload = null;
+		return beginSharedUserStorageReload(userStorage).result();
+	}
+
+	/**
+	 * Starts a reload with a separate producer retirement view. A failed or
+	 * cancelled observer is not proof that running callbacks have stopped.
+	 * On disable, unclaimed callbacks become inert without another scheduler run.
+	 */
+	public com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation beginSharedUserStorageReload(boolean userStorage) {
+		ReloadAttempt selected = null;
+		ReloadAttempt.ReloadCallback config = null;
+		CompletableFuture<Void> configResult = new CompletableFuture<>(), configDrain = new CompletableFuture<>();
+		synchronized (lifecycleLock) {
+			ReloadAttempt current = userStorageReloadAttempt;
+			if (advancedCoreShutdownStarted || userStorageShutdownIncomplete
+					|| (current != null && current.retainedReplacement != null && current.isSealed()))
+				return rejectedStorageReload(current);
+			if (current != null && !current.isSealed()) {
+				if (userStorage) return current.storageRequested && !current.result.isDone()
+						? current.operation : rejectedStorageReload(current);
+				config = current.reserve(() -> {
+					try { reloadAdvancedCoreNow(false); configResult.complete(null); }
+					catch (Throwable failure) { configResult.completeExceptionally(failure); }
+					finally { configDrain.complete(null); }
+				}, () -> {
+					configResult.completeExceptionally(new IllegalStateException("Reload admission is closed"));
+					configDrain.complete(null);
+				});
+				if (config != null) selected = current;
 			}
-			return completion;
+			if (selected == null) {
+				selected = new ReloadAttempt(userStorage);
+				userStorageReloadAttempt = selected;
+			}
 		}
+		if (config != null) {
+			config.run();
+			return new com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation(configResult, configDrain);
+		}
+		ReloadAttempt attempt = selected;
+		if (!userStorage || !hasActiveSharedUserRuntime()) {
+			attempt.submit(Runnable::run, () -> {
+				try { reloadAdvancedCoreNow(userStorage); attempt.result.complete(null); }
+				catch (Throwable failure) { attempt.result.completeExceptionally(failure); }
+			}, () -> {});
+		} else {
+			attempt.submit(task -> getBukkitScheduler().runTask(this, task),
+					() -> beginSharedUserStorageReload(attempt.result), () -> {});
+		}
+		return attempt.operation;
+	}
+
+	private com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation rejectedStorageReload(ReloadAttempt retained) {
+		return new com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation(
+				CompletableFuture.failedFuture(new IllegalStateException("Reload admission is closed")),
+				retained == null ? CompletableFuture.completedFuture(null) : retained.operation.quiescence());
+	}
+
+	/** One bounded callback set for this reload, never exposed through its observer. */
+	private final class ReloadAttempt {
+		final CompletableFuture<Void> result = new CompletableFuture<>();
+		final CompletableFuture<Void> drained = new CompletableFuture<>();
+		final CompletableFuture<Void> observedResult = new CompletableFuture<>(), observedDrain = new CompletableFuture<>();
+		final com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation operation =
+				new com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation(observedResult, observedDrain);
+		final java.util.concurrent.atomic.AtomicBoolean resultDelivered = new java.util.concurrent.atomic.AtomicBoolean();
+		final boolean storageRequested;
+		final java.util.ArrayList<ReloadCallback> callbacks = new java.util.ArrayList<>();
+		volatile boolean stopping;
+		private boolean sealed;
+		volatile boolean preparedOwner;
+		volatile boolean committed;
+		volatile UserStorageReplacement retainedReplacement;
+		// Capture custody before preload can change configuration/manager fields.
+		final UserStorageOwner predecessor = nativeUserStorageOwner;
+		final MySQL predecessorMysql = mysql;
+		final Database predecessorDatabase = database;
+		final UserDataManager manager;
+		ReloadAttempt(boolean storageRequested) {
+			this.storageRequested = storageRequested;
+			// New quiescence observers must never execute inside producer retirement.
+			drained.whenComplete((ignored, failure) -> CompletableFuture.runAsync(() -> observedDrain.complete(null)));
+			UserManager users = getLoadedUserManager();
+			manager = users == null ? null : users.getDataManager();
+		}
+
+		synchronized boolean isSealed() { return sealed; }
+
+		synchronized ReloadCallback reserve(Runnable work, Runnable abandoned) {
+			if (stopping || sealed) return null;
+			ReloadCallback callback = new ReloadCallback(work, abandoned);
+			callbacks.add(callback);
+			return callback;
+		}
+
+		void submit(java.util.function.Consumer<Runnable> dispatcher, Runnable work, Runnable abandoned) {
+			ReloadCallback callback = reserve(work, abandoned);
+			if (callback == null) { abandoned.run(); settleDrain(); return; }
+			callback.dispatch(dispatcher);
+		}
+
+		void stop() {
+			java.util.List<ReloadCallback> queued;
+			synchronized (this) {
+				stopping = true;
+				queued = new java.util.ArrayList<>(callbacks);
+			}
+			result.completeExceptionally(new IllegalStateException(committed
+					? "User storage was published; reload finalization was cancelled by disable"
+					: "User storage reload cancelled by disable"));
+			for (ReloadCallback callback : queued) callback.reject();
+			settleDrain();
+			deliverResult();
+		}
+
+		void settleDrain() {
+			boolean complete;
+			synchronized (this) {
+				complete = callbacks.isEmpty() && result.isDone();
+				if (complete) sealed = true;
+			}
+			if (complete) { drained.complete(null); deliverResult(); }
+		}
+
+		void deliverResult() {
+			if (!result.isDone() || !resultDelivered.compareAndSet(false, true)) return;
+			Runnable deliver = () -> result.whenComplete((value, failure) -> {
+				if (failure == null) observedResult.complete(null);
+				else observedResult.completeExceptionally(failure);
+			});
+			// Preserve normal success-callback ownership, after custody retirement.
+			// Only the newly introduced disable outcome uses the existing CF executor.
+			if (stopping || advancedCoreShutdownStarted) CompletableFuture.runAsync(deliver);
+			else deliver.run();
+		}
+
+		final class ReloadCallback implements Runnable {
+			final Runnable work, abandoned;
+			int state; // 0 queued, 1 running, 2 retired
+			boolean dispatching, abandoning;
+			ReloadCallback(Runnable work, Runnable abandoned) { this.work = work; this.abandoned = abandoned; }
+
+			void dispatch(java.util.function.Consumer<Runnable> dispatcher) {
+				boolean entered;
+				synchronized (lifecycleLock) {
+					synchronized (ReloadAttempt.this) {
+						entered = state == 0 && !stopping && !advancedCoreShutdownStarted;
+						if (entered) dispatching = true;
+					}
+				}
+				if (!entered) { reject(); return; }
+				// Entered dispatch remains custody even when disable invalidates its callback.
+				try { dispatcher.accept(this); }
+				catch (Throwable failure) { result.completeExceptionally(failure); reject(); }
+				finally {
+					synchronized (ReloadAttempt.this) { dispatching = false; removeIfRetired(); }
+					settleDrain();
+				}
+			}
+
+			@Override public void run() {
+				boolean claimed;
+				synchronized (lifecycleLock) {
+					synchronized (ReloadAttempt.this) {
+						claimed = state == 0 && !stopping && !advancedCoreShutdownStarted;
+						if (claimed) state = 1;
+					}
+				}
+				if (!claimed) { reject(); return; }
+				try { work.run(); }
+				finally {
+					synchronized (ReloadAttempt.this) { state = 2; removeIfRetired(); }
+					settleDrain();
+				}
+			}
+			void removeIfRetired() {
+				if (state == 2 && !dispatching && !abandoning) callbacks.remove(this);
+			}
+			void reject() {
+				synchronized (ReloadAttempt.this) {
+					if (state != 0) return;
+					state = 2;
+					abandoning = true;
+				}
+				try { abandoned.run(); } finally {
+					synchronized (ReloadAttempt.this) { abandoning = false; removeIfRetired(); }
+					settleDrain();
+				}
+			}
+		}
+	}
+
+	private ReloadAttempt reloadAttempt(CompletableFuture<Void> result) {
+		ReloadAttempt attempt = userStorageReloadAttempt;
+		return attempt != null && attempt.result == result ? attempt : null;
 	}
 
 	private boolean hasActiveSharedUserRuntime() {
@@ -1680,10 +1865,11 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			getServerDataFile().reloadData();
 			rewardHandler.loadRewards();
 			getOptions().load(this);
-			getBukkitScheduler().runTaskAsynchronously(this, () -> replaceSharedUserStorage(completion));
+			ReloadAttempt attempt = reloadAttempt(completion);
+			attempt.submit(task -> getBukkitScheduler().runTaskAsynchronously(this, task),
+					() -> replaceSharedUserStorage(completion), () -> {});
 		} catch (Throwable failure) {
 			completion.completeExceptionally(failure);
-			clearSharedUserStorageReload(completion);
 		}
 	}
 
@@ -1692,20 +1878,37 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		try {
 			replacement = prepareUserStorageReplacement(getOptions().getStorageType());
 			UserStorageReplacement prepared = replacement;
-			getUserManager().getDataManager().replaceSharedSqlBackendAsync(prepared.backend(),
-					() -> installUserStorageReplacement(prepared)).whenComplete((ignored, failure) -> {
+			ReloadAttempt attempt = reloadAttempt(completion);
+			attempt.retainedReplacement = prepared;
+			attempt.preparedOwner = true;
+			if (attempt.stopping) {
+				prepared.closeUnpublished();
+				attempt.preparedOwner = false;
+				attempt.retainedReplacement = null;
+				return;
+			}
+			UserDataManager manager = attempt.manager;
+			// Prepare fallible native work before entering the paired publication.
+			retryPendingNativeUserStorageCloses();
+			UserStorageOwner preparedNativeOwner = prepared.owner();
+			manager.replaceSharedSqlBackendAsync(prepared.backend(),
+					commit -> publishUserStorageReplacement(prepared, preparedNativeOwner, attempt, commit),
+					() -> retireNativeUserStorageOwner(attempt.predecessorMysql != prepared.mysql() ? attempt.predecessorMysql : null,
+							attempt.predecessorDatabase != prepared.database() ? attempt.predecessorDatabase : null),
+					() -> attempt.committed,
+					task -> attempt.submit(manager.getTimer()::execute, task,
+							() -> ((java.util.concurrent.Future<?>) task).cancel(false))).whenComplete((ignored, failure) -> {
 				if (failure != null) {
-					// SharedUserDataRuntime reports an exception here only before it
-					// publishes the replacement route. A post-publication old-owner close
-					// is retained there for retry and deliberately completes successfully.
+					// Known pre-commit failure closes only unpublished resources. An
+					// unexpected partial publication retains both captured owners.
 					failSharedUserStorageReplacement(completion, prepared, failure);
 					return;
 				}
 				try {
-					getBukkitScheduler().runTask(this, () -> completeSharedUserStorageReload(completion));
+					attempt.submit(task -> getBukkitScheduler().runTask(this, task),
+							() -> completeSharedUserStorageReload(completion), () -> {});
 				} catch (Throwable completionFailure) {
 					completion.completeExceptionally(completionFailure);
-					clearSharedUserStorageReload(completion);
 				}
 			});
 		} catch (Throwable failure) {
@@ -1720,13 +1923,20 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private void failSharedUserStorageReplacement(CompletableFuture<Void> completion,
 			UserStorageReplacement replacement, Throwable failure) {
 		Throwable reported = failure;
+		ReloadAttempt attempt = reloadAttempt(completion);
 		try {
-			if (replacement != null) replacement.closeUnpublished();
+			// Disable may cancel an accepted writer on its owner thread. Never do
+			// database cleanup there or close a replacement already made visible.
+			if (replacement != null && (attempt == null || (!attempt.stopping && !attempt.committed))) {
+				replacement.closeUnpublished();
+				if (attempt != null) { attempt.preparedOwner = false; attempt.retainedReplacement = null; }
+			}
 		} catch (Throwable closeFailure) {
+			if (attempt != null) { synchronized (lifecycleLock) { userStorageShutdownIncomplete = true; } }
 			reported = preserveFailure(reported, closeFailure);
 		} finally {
-			try { completion.completeExceptionally(reported); }
-			finally { clearSharedUserStorageReload(completion); }
+			if (attempt != null && attempt.committed) { synchronized (lifecycleLock) { userStorageShutdownIncomplete = true; } }
+			completion.completeExceptionally(reported);
 		}
 	}
 
@@ -1735,23 +1945,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			finishReloadAdvancedCore();
 			completion.complete(null);
 		} catch (Throwable failure) { completion.completeExceptionally(failure); }
-		finally { clearSharedUserStorageReload(completion); }
 	}
 
-	private void clearSharedUserStorageReload(CompletableFuture<Void> completion) {
-		synchronized (userStorageReloadLock()) {
-			if (userStorageReload == completion) userStorageReload = null;
-		}
-	}
-
-	private Object userStorageReloadLock() {
-		Object lock = userStorageReloadLock;
-		if (lock != null) return lock;
-		synchronized (this) {
-			if (userStorageReloadLock == null) userStorageReloadLock = new Object();
-			return userStorageReloadLock;
-		}
-	}
 
 	private UserStorageReplacement prepareUserStorageReplacement(UserStorage storageType) {
 		if (storageType == null) throw new IllegalArgumentException("User storage must be SQLITE or MYSQL");
@@ -1773,17 +1968,26 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				new BukkitSqlUserBackend(this, storageType, replacementMysql, null));
 	}
 
-	private void installUserStorageReplacement(UserStorageReplacement replacement) {
-		retryPendingNativeUserStorageCloses();
-		MySQL previousMysql = mysql;
-		Database previousDatabase = database;
-		mysql = replacement.mysql();
-		database = replacement.database();
-		// Publish only after both legacy fields have been assigned. The shared route
-		// picks this exact snapshot up in the same lifecycle write admission.
-		nativeUserStorageOwner = replacement.owner();
-		retireNativeUserStorageOwner(previousMysql != mysql ? previousMysql : null,
-				previousDatabase != database ? previousDatabase : null);
+
+	/** Called under the shared writer. Field publication shares disable's admission transition. */
+	private void publishUserStorageReplacement(UserStorageReplacement replacement, UserStorageOwner preparedOwner,
+			ReloadAttempt attempt, Runnable routeCommit) {
+		synchronized (lifecycleLock) {
+			if (advancedCoreShutdownStarted || attempt.stopping)
+				throw new IllegalStateException("Reload retired before publication");
+			UserManager users = getLoadedUserManager();
+			if (mysql != attempt.predecessorMysql || database != attempt.predecessorDatabase
+					|| nativeUserStorageOwner != attempt.predecessor || users == null
+					|| users.getDataManager() != attempt.manager)
+				throw new IllegalStateException("User storage predecessor changed during reload preparation");
+			mysql = replacement.mysql();
+			database = replacement.database();
+			nativeUserStorageOwner = preparedOwner;
+			attempt.committed = true;
+			routeCommit.run();
+			attempt.preparedOwner = false;
+			attempt.retainedReplacement = null;
+		}
 	}
 
 	private void retireNativeUserStorageOwner(MySQL previousMysql, Database previousDatabase) {
@@ -1848,6 +2052,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private record UserStorageReplacement(UserStorage storageType, Database database, MySQL mysql,
 			BukkitSqlUserBackend backend) {
 		private UserStorageOwner owner() {
+			UserStorageOwner prepared = backend.nativeStorageOwner();
+			if (prepared != null) return prepared;
 			return new UserStorageOwner(storageType, mysql, database == null ? null : findUserTable(database));
 		}
 

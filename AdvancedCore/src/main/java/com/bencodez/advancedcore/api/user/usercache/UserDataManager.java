@@ -210,6 +210,17 @@ public class UserDataManager {
 		sharedSqlRoute = new SharedSqlRoute(backend, owner, lifecycleGate, gate, exclusiveGate);
 	}
 
+	/** Validate and allocate the route before publication; commit is one volatile store under the shared writer. */
+	public final Runnable prepareSharedSqlBackendBinding(SharedUserDataRuntime.BindingAdmission admission, SqlUserBackend backend,
+			AdvancedCorePlugin.UserStorageOwner owner, Consumer<Runnable> lifecycleGate,
+			BiConsumer<UUID, Runnable> gate, BiConsumer<UUID, Runnable> exclusiveGate) {
+		admission.validatePreparation(backend);
+		if (owner != null && owner.storageType() != backend.storageType())
+			throw new IllegalStateException("Native user storage owner does not match the shared backend");
+		SharedSqlRoute prepared = new SharedSqlRoute(backend, owner, lifecycleGate, gate, exclusiveGate);
+		return admission.preparedCommit(() -> sharedSqlRoute = prepared);
+	}
+
 	/** Compatibility overload for adapters that only need the global lifecycle gate. */
 	public final synchronized void bindSharedSqlBackend(SqlUserBackend backend, Consumer<Runnable> gate) {
 		Objects.requireNonNull(gate, "gate");
@@ -382,8 +393,31 @@ public class UserDataManager {
 	 * is still protected from a concurrent retirement admission.
 	 */
 	public final CompletionStage<Void> replaceSharedSqlBackendAsync(SqlUserBackend replacement, Runnable afterReplacement) {
-		Objects.requireNonNull(replacement, "replacement");
+		return replaceSharedSqlBackendAsync(replacement, afterReplacement, timer::execute);
+	}
+
+	/** SDK reload dispatch. Cancellation is accepted only before the writer enters; running work retains custody. */
+	public final CompletionStage<Void> replaceSharedSqlBackendAsync(SqlUserBackend replacement,
+			Runnable afterReplacement, Consumer<Runnable> dispatch) {
 		Objects.requireNonNull(afterReplacement, "afterReplacement");
+		return dispatchSharedSqlReplacement(replacement, afterReplacement, null, () -> {}, () -> false, dispatch);
+	}
+
+	/** SDK paired publication; the publisher executes the prepared route commit in its native cutover. */
+	public final CompletionStage<Void> replaceSharedSqlBackendAsync(SqlUserBackend replacement,
+			Consumer<Runnable> publishNative, Runnable afterCommit, java.util.function.BooleanSupplier nativePublished,
+			Consumer<Runnable> dispatch) {
+		Objects.requireNonNull(publishNative, "publishNative");
+		return dispatchSharedSqlReplacement(replacement, null, publishNative, afterCommit, nativePublished, dispatch);
+	}
+
+	private CompletionStage<Void> dispatchSharedSqlReplacement(SqlUserBackend replacement,
+			Runnable legacyPublication, Consumer<Runnable> publishNative, Runnable afterCommit,
+			java.util.function.BooleanSupplier nativePublished, Consumer<Runnable> dispatch) {
+		Objects.requireNonNull(dispatch, "dispatch");
+		Objects.requireNonNull(replacement, "replacement");
+		Objects.requireNonNull(afterCommit, "afterCommit");
+		Objects.requireNonNull(nativePublished, "nativePublished");
 		SharedUserDataRuntime runtime;
 		CompletableFuture<Void> completion = new CompletableFuture<>();
 		synchronized (this) {
@@ -391,39 +425,57 @@ public class UserDataManager {
 			if (runtime == null || sharedRuntimeRetiring) {
 				completion.completeExceptionally(new IllegalStateException(
 						"Shared user storage is retiring and cannot be reloaded"));
-				return completion;
+				return completion.minimalCompletionStage();
 			}
-			if (sharedRuntimeReplacement != null && !sharedRuntimeReplacement.toCompletableFuture().isDone()) {
+			if (sharedRuntimeReplacing) {
 				completion.completeExceptionally(new IllegalStateException("Shared user storage reload is already in progress"));
-				return completion;
+				return completion.minimalCompletionStage();
 			}
 			sharedRuntimeReplacement = completion;
 			sharedRuntimeReplacing = true;
 		}
-		try {
-			timer.execute(() -> {
-				Throwable replacementFailure = null;
-				try {
-					runtime.replaceBackend(replacement, afterReplacement);
-				} catch (Throwable failure) {
-					replacementFailure = failure;
-				} finally {
-					synchronized (UserDataManager.this) {
-						if (sharedRuntimeReplacement == completion) sharedRuntimeReplacement = null;
+		var writer = new java.util.concurrent.FutureTask<Void>(() -> {
+			if (legacyPublication != null) runtime.replaceBackend(replacement, legacyPublication);
+			else runtime.replaceBackend(replacement, publishNative, afterCommit, nativePublished);
+			return null;
+		}) {
+			private final AtomicInteger execution = new AtomicInteger();
+			private final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean();
+			@Override public void run() {
+				if (!execution.compareAndSet(0, 1)) return;
+				try { super.run(); }
+				finally { execution.set(2); finishRetirement(); }
+			}
+			@Override public boolean cancel(boolean mayInterruptIfRunning) {
+				if (!execution.compareAndSet(0, 2)) return false;
+				return super.cancel(false);
+			}
+			@Override protected void done() {
+				if (execution.get() == 2) finishRetirement();
+			}
+			private void finishRetirement() {
+				if (!settled.compareAndSet(false, true)) return;
+				Throwable failure = null;
+				try { get(); }
+				catch (java.util.concurrent.ExecutionException thrown) { failure = thrown.getCause(); }
+				catch (InterruptedException thrown) { Thread.currentThread().interrupt(); failure = thrown; }
+				catch (java.util.concurrent.CancellationException thrown) { failure = thrown; }
+				synchronized (UserDataManager.this) {
+					if (sharedRuntimeReplacement == completion) {
+						sharedRuntimeReplacement = null;
 						sharedRuntimeReplacing = false;
 					}
 				}
-				if (replacementFailure == null) completion.complete(null);
-				else completion.completeExceptionally(replacementFailure);
-			});
-		} catch (RuntimeException | Error failure) {
-			completion.completeExceptionally(failure);
-			synchronized (this) {
-				if (sharedRuntimeReplacement == completion) sharedRuntimeReplacement = null;
-				sharedRuntimeReplacing = false;
+				if (failure == null) completion.complete(null);
+				else completion.completeExceptionally(failure);
 			}
+		};
+		try { dispatch.accept(writer); }
+		catch (RuntimeException | Error failure) {
+			completion.completeExceptionally(failure);
+			writer.cancel(false);
 		}
-		return completion;
+		return completion.minimalCompletionStage();
 	}
 
 	/**

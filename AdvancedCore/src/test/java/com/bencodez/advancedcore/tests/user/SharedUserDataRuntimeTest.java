@@ -40,6 +40,162 @@ import com.bencodez.simpleapi.sql.data.DataValueInt;
 import com.bencodez.simpleapi.sql.data.DataValueString;
 
 class SharedUserDataRuntimeTest {
+    @Test
+    void preparedCommitCannotBeReplayedAfterThePublisherReturns() {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        var retained = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(replacement,
+                retained::set, () -> {}, () -> false));
+        assertSame(predecessor, runtime.backend());
+        assertThrows(IllegalStateException.class, () -> retained.get().run());
+        assertSame(predecessor, runtime.backend());
+        verify(cache, never()).bindBackend(replacement);
+    }
+
+    @Test
+    void preparedCommitRejectsAnotherThreadBeforeRouteMutation() {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        runtime.replaceBackend(replacement, commit -> {
+            var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            Thread wrongOwner = new Thread(() -> {
+                try { commit.run(); } catch (Throwable thrown) { failure.set(thrown); }
+            }, "wrong-publication-owner");
+            wrongOwner.start();
+            try { wrongOwner.join(5000); }
+            catch (InterruptedException interrupted) { throw new RuntimeException(interrupted); }
+            assertFalse(wrongOwner.isAlive());
+            assertTrue(failure.get() instanceof IllegalStateException, "foreign thread must not mutate the route");
+            assertSame(predecessor, runtime.backend());
+            commit.run();
+        }, () -> {}, () -> false);
+        assertSame(replacement, runtime.backend());
+    }
+
+    @Test
+    void legacyThrowingCallbackKeepsTheOriginalPredecessorUsableAndClosable() throws Exception {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(replacement,
+                () -> { throw new IllegalStateException("legacy validation failure"); }));
+        assertFalse(runtime.isRetiring(), "legacy callback failure must preserve c100 behavior");
+        assertEquals("A", runtime.withStorageReadAdmission(() -> "A"));
+        verify(cache).cancelRetirement();
+        runtime.closeAsync(Runnable::run).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        verify(predecessor).close();
+    }
+
+    @Test
+    void knownNativePrecommitFailureDoesNotFenceThePredecessorRoute() {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(replacement,
+                commit -> { throw new IllegalStateException("predecessor changed before native publication"); },
+                () -> { throw new AssertionError("retirement cannot start before publication"); }, () -> false));
+        assertFalse(runtime.isRetiring());
+        assertEquals("A", runtime.withStorageReadAdmission(() -> "A"));
+        verify(cache).cancelRetirement();
+        verify(cache, never()).bindBackend(replacement);
+        verify(predecessor, never()).close();
+    }
+
+    @Test
+    void queuedCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("route binding failed"))
+                .when(cache).bindBackend(replacement);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var writerFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread writer = new Thread(() -> {
+            try { runtime.replaceBackend(replacement, commit -> {
+                entered.countDown();
+                try { assertTrue(release.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException interrupted) { throw new RuntimeException(interrupted); }
+                commit.run();
+            }, () -> {}, () -> true); } catch (Throwable failure) { writerFailure.set(failure); }
+        }, "publication-before-queued-close");
+        var queued = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        try {
+            writer.start();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var close = runtime.closeAsync(queued::set);
+            release.countDown();
+            writer.join(5000);
+            assertFalse(writer.isAlive());
+            assertTrue(writerFailure.get() instanceof IllegalStateException);
+            queued.get().run();
+            assertTrue(close.toCompletableFuture().isCompletedExceptionally(),
+                    "queued close must recheck uncertain publication under its writer admission");
+            verify(predecessor, never()).close();
+            verify(replacement, never()).close();
+        } finally { release.countDown(); writer.join(5000); }
+    }
+
+    @Test
+    void failedBindingAfterPlatformPublicationFencesReadersAndRetirement() {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("route binding failed"))
+                .when(cache).bindBackend(replacement);
+        var published = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(replacement,
+                commit -> { published.set(true); commit.run(); }, () -> {}, published::get));
+        assertTrue(published.get());
+        assertTrue(runtime.isRetiring(), "unknown visible owner must not reopen predecessor route");
+        assertThrows(IllegalStateException.class, () -> runtime.withStorageReadAdmission(() -> "mixed pair"));
+        assertTrue(runtime.closeAsync(Runnable::run).toCompletableFuture().isCompletedExceptionally());
+        verify(cache, never()).cancelRetirement();
+        verify(cache, never()).dispatchAllNotifications();
+        verify(predecessor, never()).close();
+        verify(replacement, never()).close();
+    }
+
+    @Test
+    void failureBeforePublicationRetainsOpenPredecessor() {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(predecessor, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("cache preparation failed"))
+                .when(cache).clearAfterFlush();
+        var published = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(replacement, () -> published.set(true)));
+        assertFalse(published.get());
+        assertFalse(runtime.isRetiring());
+        assertEquals("A", runtime.withStorageReadAdmission(() -> "A"));
+        verify(cache).cancelRetirement();
+        verify(predecessor, never()).close();
+    }
+
 	@Test
 	void backendReplacementDiscardsNotificationsFromRetiredCacheGeneration() {
 		SqlUserBackend first = mock(SqlUserBackend.class);
