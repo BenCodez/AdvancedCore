@@ -389,18 +389,30 @@ class SharedUserStorageReloadSafetyTest {
 
     @Test void observedOrForgedRetirementFutureCannotAuthorizeManagerRestoration() throws Exception {
         try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
-            var f = operationFixture(); var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
+            var f = operationFixture(); var runtime = org.mockito.Mockito.spy(f.runtime);
+            setPrivateField(f.manager, "sharedRuntime", runtime);
+            var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
             var original = f.manager.getTimer(); setPrivateField(f.manager, "timer", timer); original.shutdownNow();
+            var observed = new AtomicReference<CompletionStage<Void>>(); var probed = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call -> {
+                boolean retiring = (boolean) call.callRealMethod();
+                if (runtime.storageAdmission().isStopping() && probed.compareAndSet(false, true)) {
+                    assertFalse(retiring); assertFalse(runtime.isClosed()); assertFalse(f.manager.hasSharedRuntime());
+                    assertFalse((boolean) getPrivateField(f.manager, "sharedRuntimeIncompleteShutdown"));
+                    assertSame(runtime, getPrivateField(f.manager, "sharedRuntimeRetirementOwner"));
+                    f.manager.restoreSharedRuntimeAfterRevocation(runtime, observed.get());
+                    f.manager.restoreSharedRuntimeAfterRevocation(runtime, new CompletableFuture<>());
+                    assertFalse(f.manager.hasSharedRuntime(), "only the exact private completion may restore this manager");
+                }
+                return retiring;
+            }).when(runtime).isRetiring();
             try {
-                var observed = f.manager.closeSharedRuntimeAsyncCompletion(() -> {});
-                assertFalse(f.manager.hasSharedRuntime());
-                f.manager.restoreSharedRuntimeAfterRevocation(f.runtime, observed);
-                f.manager.restoreSharedRuntimeAfterRevocation(f.runtime, new CompletableFuture<>());
+                observed.set(f.manager.closeSharedRuntimeAsyncCompletion(() -> {}));
                 assertFalse(f.manager.hasSharedRuntime());
                 f.reload.plugin.captureSharedUserStorageShutdown().quiescence().toCompletableFuture().get(3, TimeUnit.SECONDS);
-                assertTrue(f.manager.hasSharedRuntime());
+                assertTrue(probed.get()); assertTrue(f.manager.hasSharedRuntime());
                 assertThrows(java.util.concurrent.ExecutionException.class,
-                        () -> observed.toCompletableFuture().get(3, TimeUnit.SECONDS));
+                        () -> observed.get().toCompletableFuture().get(3, TimeUnit.SECONDS));
             } finally { f.manager.getTimer().shutdownNow(); }
         }
     }
@@ -422,6 +434,75 @@ class SharedUserStorageReloadSafetyTest {
                 assertTrue(f.runtime.isClosed()); assertTrue(retirement.isDone());
             } finally { worker.shutdownNow(); assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS));
                 f.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+
+    @Test void retirementObserverCanAwaitTheCloseResultWithoutBlockingItsPublisher() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var f = operationFixture(); var scope = f.runtime.storageAdmission().reserveClose(f.runtime);
+            var queued = new AtomicReference<Runnable>(); var close = scope.closeRuntime(queued::set, () -> {});
+            var observed = scope.retirement().thenRun(() -> {
+                try { close.toCompletableFuture().get(1, TimeUnit.SECONDS); }
+                catch (Exception failure) { throw new java.util.concurrent.CompletionException(failure); }
+            });
+            var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try { worker.submit(queued.get()).get(3, TimeUnit.SECONDS); observed.toCompletableFuture().get(3, TimeUnit.SECONDS); }
+            finally { worker.shutdownNow(); assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS)); f.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test void quiescenceObserverCannotBlockLastLeaseRelease() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var f = operationFixture(); var ticket = f.manager.tryBeginSharedUserStorageOperation(f.owner);
+            var decision = f.reload.plugin.captureSharedUserStorageShutdown();
+            CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+            var observed = decision.quiescence().thenRun(() -> {
+                entered.countDown(); try { assertTrue(release.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new RuntimeException(e); }
+            });
+            var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try { var exiting = worker.submit(ticket::complete); assertTrue(entered.await(3, TimeUnit.SECONDS));
+                exiting.get(1, TimeUnit.SECONDS); release.countDown(); observed.toCompletableFuture().get(3, TimeUnit.SECONDS); }
+            finally { release.countDown(); ticket.complete(); worker.shutdownNow(); assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS));
+                f.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+
+    @Test void aSecondStopCannotRunAnExistingQuiescenceObserverInline() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var f = operationFixture(); var admission = f.runtime.storageAdmission();
+            CountDownLatch firstPublisher = new CountDownLatch(1), releaseFirst = new CountDownLatch(1);
+            var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var drain = new CompletableFuture<Void>() {
+                @Override public boolean complete(Void value) {
+                    if (first.compareAndSet(true, false)) {
+                        firstPublisher.countDown();
+                        try { assertTrue(releaseFirst.await(5, TimeUnit.SECONDS)); }
+                        catch (InterruptedException e) { throw new RuntimeException(e); }
+                    }
+                    return super.complete(value);
+                }
+            };
+            setPrivateField(admission, "drain", drain);
+            var ticket = f.manager.tryBeginSharedUserStorageOperation(f.owner);
+            var decision = f.reload.plugin.captureSharedUserStorageShutdown();
+            CountDownLatch observer = new CountDownLatch(1), releaseObserver = new CountDownLatch(1);
+            var observed = decision.quiescence().thenRun(() -> {
+                observer.countDown(); try { assertTrue(releaseObserver.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new RuntimeException(e); }
+            });
+            var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                var exiting = workers.submit(ticket::complete); assertTrue(firstPublisher.await(3, TimeUnit.SECONDS));
+                Object proof = getPrivateField(f.reload.plugin, "storageAdmissionAuthority");
+                var second = workers.submit(() -> admission.stop(proof));
+                assertTrue(observer.await(3, TimeUnit.SECONDS)); second.get(1, TimeUnit.SECONDS);
+                releaseObserver.countDown(); releaseFirst.countDown(); exiting.get(3, TimeUnit.SECONDS);
+                observed.toCompletableFuture().get(3, TimeUnit.SECONDS);
+            } finally { releaseObserver.countDown(); releaseFirst.countDown(); ticket.complete(); workers.shutdownNow();
+                assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS)); f.manager.getTimer().shutdownNow(); }
         }
     }
 

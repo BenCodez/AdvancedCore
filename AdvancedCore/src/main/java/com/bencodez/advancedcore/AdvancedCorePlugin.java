@@ -1598,16 +1598,17 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
         ReloadAttempt reload = userStorageReloadAttempt, config = configReloadAttempt;
         if (reload != null) reload.stop();
         if (config != null) config.stop();
-        var actual = CompletableFuture.allOf(admission.stop(storageAdmissionAuthority).toCompletableFuture(),
+        var privateDrain = CompletableFuture.allOf(
                 reload == null ? CompletableFuture.completedFuture(null) : reload.drained,
                 config == null ? CompletableFuture.completedFuture(null) : config.drained);
-        boolean permitted = actual.isDone() && !actual.isCompletedExceptionally()
+        var actual = CompletableFuture.allOf(admission.stop(storageAdmissionAuthority).toCompletableFuture(), privateDrain);
+        boolean permitted = admission.hasQuiesced() && privateDrain.isDone() && !privateDrain.isCompletedExceptionally()
                 && !userStorageShutdownIncomplete && !userStorageNativeCloseUnconfirmed
                 && admission.nativeStateConfirmed() && (reload == null || !reload.preparedOwner);
         synchronized (lifecycleLock) {
             if (producerShutdown == null) {
                 var decision = new com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown(
-                        actual.minimalCompletionStage(), permitted);
+                        permitted ? CompletableFuture.completedStage(null) : actual.minimalCompletionStage(), permitted);
                 admission.shutdownDecision(storageAdmissionAuthority, decision);
                 userStorageShutdownIncomplete = !permitted;
                 producerShutdown = decision;

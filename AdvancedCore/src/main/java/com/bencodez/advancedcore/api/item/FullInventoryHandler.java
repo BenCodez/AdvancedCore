@@ -55,6 +55,11 @@ public class FullInventoryHandler {
 
 	private final AdvancedCorePlugin plugin;
 	private boolean shutdownFileRequired;
+    private ServerData shutdownOwner;
+    private int shutdownPreparationAttempts;
+    private boolean shutdownSubmissionRejected;
+    // Failure custody survives replacement of the caller's observation stage.
+    private volatile boolean shutdownPreparationFailed;
 	private final ReentrantReadWriteLock deliveryLock = new ReentrantReadWriteLock(true);
 	private final AtomicBoolean shuttingDown = new AtomicBoolean();
 	private final java.util.concurrent.atomic.AtomicReference<CompletionStage<Void>> shutdownPersistence =
@@ -388,22 +393,57 @@ public class FullInventoryHandler {
 		CompletionStage<Void> observation = completion.minimalCompletionStage();
 		final ServerData serverData;
 		synchronized (shutdownPersistence) {
-			if (shutdownPersistence.get() != null) return shutdownPersistence.get();
-			serverData = plugin.getServerDataFile();
-			shutdownFileRequired = plugin.isLoadServerData();
-			shuttingDown.set(true);
+            if (shutdownPersistence.get() != null && (!shutdownSubmissionRejected || shutdownPreparationAttempts == 2))
+                return shutdownPersistence.get();
+            if (shutdownPersistence.get() == null) {
+                shutdownOwner = plugin.getServerDataFile();
+                shutdownFileRequired = plugin.isLoadServerData();
+                shuttingDown.set(true);
+            }
+            serverData = shutdownOwner;
+            shutdownPreparationAttempts++;
+            shutdownSubmissionRejected = false;
 			shutdownPersistence.set(observation);
 		}
+        // A known unentered rejection gets one retry; accepted work remains in custody.
+        var claim = new java.util.concurrent.atomic.AtomicInteger();
+        var actualFinished = new CompletableFuture<Void>();
+        var dispatchFinished = new CompletableFuture<Void>();
+        var actualFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var dispatchFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        CompletableFuture.allOf(actualFinished, dispatchFinished).whenComplete((ignored, unused) -> {
+            Throwable failure = dispatchFailure.get(), workFailure = actualFailure.get();
+            if (failure == null) failure = workFailure;
+            else if (workFailure != null && workFailure != failure) failure.addSuppressed(workFailure);
+            if (failure == null) completion.complete(null);
+            else completion.completeExceptionally(failure);
+        });
 		try {
 			persistenceExecutor.execute(() -> {
+                if (!claim.compareAndSet(0, 1)) return;
 				try {
 					finalSnapshot(serverData, false, persistenceExecutor, true).whenComplete((ignored, failure) -> {
-						if (failure == null) completion.complete(null);
-						else completion.completeExceptionally(failure);
+                        actualFailure.set(failure);
+                        if (failure != null) shutdownPreparationFailed = true;
+                        actualFinished.complete(null);
 					});
-				} catch (Throwable failure) { completion.completeExceptionally(failure); }
+                } catch (Throwable failure) {
+                    shutdownPreparationFailed = true;
+                    actualFailure.set(failure);
+                    actualFinished.complete(null);
+                }
 			});
-		} catch (Throwable failure) { completion.completeExceptionally(failure); }
+        } catch (Throwable failure) {
+            shutdownPreparationFailed = true;
+            dispatchFailure.set(failure);
+            if (claim.compareAndSet(0, 2)) {
+                synchronized (shutdownPersistence) {
+                    if (shutdownPersistence.get() == observation)
+                        shutdownSubmissionRejected = failure instanceof java.util.concurrent.RejectedExecutionException;
+                }
+                actualFinished.complete(null);
+            }
+        } finally { dispatchFinished.complete(null); }
 		return observation;
 	}
 
@@ -456,6 +496,9 @@ public class FullInventoryHandler {
 			if (requireRunning && shuttingDown.get()) return CompletableFuture.failedFuture(
 					new IllegalStateException("Final inventory publication owns pending overflow"));
 			reservations = new HashMap<>(replayOverflowReservations);
+            if (!terminal && shuttingDown.get() && shutdownPreparationFailed
+                    && reservations.values().stream().anyMatch(input -> input.submissionReturned != null))
+                return CompletableFuture.failedStage(new IllegalStateException("Rejected terminal input still owns persistence"));
 			if (!terminal) reservations.values().removeIf(input -> input.submissionReturned != null);
 			submissions = CompletableFuture.allOf(reservations.values().stream()
 					.filter(input -> input.submissionReturned != null)

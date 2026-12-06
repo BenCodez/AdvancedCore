@@ -207,8 +207,12 @@ public final class SharedUserDataRuntime implements AutoCloseable {
             }
             if (queued != null) queued.abortForShutdown();
             if (settled) drain.complete(null);
-            return drain.minimalCompletionStage();
+            if (drain.isDone()) return drain.minimalCompletionStage();
+            return drain.thenApplyAsync(ignored -> (Void) null).minimalCompletionStage();
         }
+
+        /** Actual producer settlement, independent of public observation delivery. */
+        public boolean hasQuiesced() { return drain.isDone() && !drain.isCompletedExceptionally(); }
 
         private void releaseLease() {
             Transition waiting;
@@ -248,7 +252,11 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                 if (immediate) ready.complete(null);
             }
             public CompletionStage<Void> readiness() { return ready.minimalCompletionStage(); }
-            public CompletionStage<Boolean> retirement() { return retirement.minimalCompletionStage(); }
+            /** Pending observations cannot run dependents on the retiring actor. */
+            public CompletionStage<Boolean> retirement() {
+                if (retirement.isDone()) return retirement.minimalCompletionStage();
+                return retirement.thenApplyAsync(aborted -> aborted).minimalCompletionStage();
+            }
             private void enter(SharedUserDataRuntime expected) {
                 synchronized (StorageAdmission.this) {
                     if (runtime != expected || retired || cancelled || transition != this || thread != null

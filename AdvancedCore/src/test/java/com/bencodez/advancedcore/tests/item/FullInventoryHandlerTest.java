@@ -1414,7 +1414,7 @@ public class FullInventoryHandlerTest {
         }
     }
 
-    @Test void tailDeferredRejectionSettlesActualPreparationAndPlatformRejectionSettlesBothObservers() throws Exception {
+    @Test void tailDeferredRejectionRemainsFailedAndUnenteredPlatformRejectionCanRecover() throws Exception {
         Fixture f = createFixture(); f.handler.add(UUID.randomUUID(), mock(ItemStack.class));
         var prior = new java.util.concurrent.CompletableFuture<Void>();
         doAnswer(call -> prior).when(f.serverData).mutateFinalData(any());
@@ -1437,8 +1437,8 @@ public class FullInventoryHandlerTest {
         var field = platform.getClass().getDeclaredField("inventoryPersistence"); field.setAccessible(true);
         var stage = (CompletionStage<?>) field.get(platform);
         assertThrows(java.util.concurrent.ExecutionException.class, () -> stage.toCompletableFuture().get(3, TimeUnit.SECONDS));
-        assertThrows(java.util.concurrent.ExecutionException.class,
-                () -> stopped.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        stopped.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertTrue(stage.toCompletableFuture().isCompletedExceptionally(), "retry cannot rewrite the first observer's failure");
         assertFalse(stopped.handler.getTimer().isShutdown());
     }
 
@@ -1643,7 +1643,10 @@ public class FullInventoryHandlerTest {
                             any(java.util.concurrent.CompletableFuture[].class))).thenAnswer(call -> {
                         // publishSnapshot has copied the reservation and collected its signal.
                         // Settle the actual invocation before allOf can report isDone.
-                        barriers.incrementAndGet(); release.countDown(); invocation.get(3, TimeUnit.SECONDS);
+                        var signals = (java.util.concurrent.CompletableFuture<?>[]) call.getRawArguments()[0];
+                        if (signals.length == 1) {
+                            barriers.incrementAndGet(); release.countDown(); invocation.get(3, TimeUnit.SECONDS);
+                        }
                         return call.callRealMethod();
                     });
                     f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
@@ -1728,6 +1731,74 @@ public class FullInventoryHandlerTest {
             release.countDown(); delivery.get(3, TimeUnit.SECONDS); reentry.toCompletableFuture().get(3, TimeUnit.SECONDS);
             shutdown.get(3, TimeUnit.SECONDS); assertTrue(callbacks.isEmpty());
         } finally { release.countDown(); workers.shutdownNow(); assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS)); }
+    }
+
+    @Test void rejectedPreparationCannotAcknowledgeAnOmittedOrdinaryDelivery() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class); when(player.getUniqueId()).thenReturn(UUID.randomUUID());
+        f.handler.giveItem(player, mock(ItemStack.class));
+        var rejected = f.handler.prepareShutdownAsync(task -> { throw new java.util.concurrent.RejectedExecutionException(); });
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> rejected.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertFalse(f.handler.saveDurably(), "a sealed routine save must not acknowledge omitted terminal input");
+        verify(f.serverData, never()).saveDataChecked();
+    }
+
+    @Test void rejectedPreparationRetriesCapturedOwnerAndDiscardsLateRejectedTask() throws Exception {
+        Fixture f = createFixture(), replacement = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid); ItemStack item = mock(ItemStack.class);
+        f.handler.giveItem(player, item); var late = new AtomicReference<Runnable>();
+        var rejected = f.handler.prepareShutdownAsync(task -> { late.set(task); throw new java.util.concurrent.RejectedExecutionException(); });
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> rejected.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        when(f.plugin.getServerDataFile()).thenReturn(replacement.serverData);
+        f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+        late.get().run();
+        assertEquals(item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+        verify(f.serverData, times(1)).saveDataChecked(); verify(replacement.serverData, never()).mutateFinalData(any());
+    }
+
+    @Test void terminalUnenteredRejectionRetryIsBounded() throws Exception {
+        Fixture f = createFixture(); var attempts = new AtomicInteger();
+        java.util.concurrent.Executor rejected = task -> { attempts.incrementAndGet(); throw new java.util.concurrent.RejectedExecutionException(); };
+        var first = f.handler.prepareShutdownAsync(rejected);
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> first.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        var second = f.handler.prepareShutdownAsync(rejected);
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> second.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        var last = f.handler.prepareShutdownAsync(task -> { attempts.incrementAndGet(); task.run(); });
+        assertEquals(second, last); assertEquals(2, attempts.get()); verify(f.serverData, never()).mutateFinalData(any());
+    }
+
+    @Test void enteredTerminalWriterRemainsOwnedWhenDispatchThrowsAndIsNeverRetried() throws Exception {
+        Fixture f = createFixture(); var publications = deferredPublications(f);
+        f.handler.add(UUID.randomUUID(), mock(ItemStack.class));
+        var rejection = new java.util.concurrent.RejectedExecutionException("after actor entry");
+        var actual = f.handler.prepareShutdownAsync(task -> { task.run(); throw rejection; });
+        var publication = publications.poll(3, TimeUnit.SECONDS); assertNotNull(publication);
+        assertFalse(actual.toCompletableFuture().isDone(), "dispatch failure cannot settle an entered pending file write");
+        assertEquals(actual, f.handler.prepareShutdownAsync(Runnable::run));
+        publication.getValue().complete(null);
+        var failed = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> actual.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertEquals(rejection, failed.getCause());
+        assertEquals(actual, f.handler.prepareShutdownAsync(Runnable::run));
+        assertTrue(publications.isEmpty()); verify(f.serverData, times(1)).mutateFinalData(any());
+    }
+
+    @Test void rejectedPreparationFenceSurvivesPendingRetryBeforeActorEntry() throws Exception {
+        Fixture f = createFixture(), replacement = createFixture();
+        Player player = mock(Player.class); UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        ItemStack item = mock(ItemStack.class); f.handler.giveItem(player, item);
+        var failed = f.handler.prepareShutdownAsync(task -> { throw new java.util.concurrent.RejectedExecutionException(); });
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> failed.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        when(f.plugin.getServerDataFile()).thenReturn(replacement.serverData);
+        var actor = new AtomicReference<Runnable>(); var retry = f.handler.prepareShutdownAsync(actor::set);
+        assertNotNull(actor.get()); assertFalse(retry.toCompletableFuture().isDone());
+        assertFalse(f.handler.saveDurably(), "a pending retry observation cannot erase unresolved failed-terminal custody");
+        verify(replacement.serverData, never()).mutateFinalData(any()); verify(f.serverData, never()).mutateFinalData(any());
+        actor.get().run(); retry.toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertEquals(item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+        verify(f.serverData, times(1)).mutateFinalData(any()); verify(replacement.serverData, never()).mutateFinalData(any());
+        when(f.plugin.getServerDataFile()).thenReturn(f.serverData);
+        assertTrue(f.handler.saveDurably(), "actual durability removes the unresolved-backup fence");
+        verify(f.serverData, times(2)).mutateFinalData(any());
     }
 
 	private Fixture createFixture() {
