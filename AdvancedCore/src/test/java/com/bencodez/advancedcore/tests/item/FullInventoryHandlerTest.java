@@ -123,6 +123,7 @@ public class FullInventoryHandlerTest {
 	public void giveItemAlwaysUsesEntityScheduler() {
 		Fixture fixture = createFixture();
 		Player player = mock(Player.class);
+		when(player.getUniqueId()).thenReturn(UUID.randomUUID());
 		ItemStack item = mock(ItemStack.class);
 
 		fixture.handler.giveItem(player, item);
@@ -1441,16 +1442,217 @@ public class FullInventoryHandlerTest {
         assertFalse(stopped.handler.getTimer().isShutdown());
     }
 
-    @Test void queuedOrdinaryDeliveryAfterTerminalSealCannotMutateInventory() throws Exception {
+    @Test void queuedOrdinaryDeliveryBeforeTerminalSealRemainsInFinalSnapshot() throws Exception {
         Fixture f = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
         PlayerInventory inventory = mock(PlayerInventory.class); when(player.getInventory()).thenReturn(inventory);
         var callback = new AtomicReference<Runnable>();
         doAnswer(call -> { callback.set(call.getArgument(1)); return null; })
                 .when(f.bukkitScheduler).runTask(eq(f.plugin), any(Runnable.class), eq(player));
-        f.handler.giveItem(player, mock(ItemStack.class));
+        ItemStack item = mock(ItemStack.class);
+        f.handler.giveItem(player, item);
         f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
-        assertThrows(RuntimeException.class, callback.get()::run);
+        assertEquals(item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"),
+                "ordinary input accepted before sealing must survive a callback that never starts");
+        callback.get().run();
         verify(player, never()).getInventory();
+        assertEquals(List.of(item), f.handler.getItems().get(uuid));
+        verify(f.serverData, times(1)).saveDataChecked();
+    }
+
+
+    @Test void ordinaryRetiredOutcomeBeforeOrAfterReturnTransfersExactlyOnce() throws Exception {
+        for (boolean inline : new boolean[] {true, false}) {
+            Fixture f = createFixture(); Player player = mock(Player.class);
+            UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+            ItemStack item = mock(ItemStack.class); AtomicReference<Runnable> retired = new AtomicReference<>();
+            AtomicReference<Runnable> action = new AtomicReference<>();
+            try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                        eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                        .thenAnswer(call -> { action.set(call.getArgument(2)); retired.set(call.getArgument(3));
+                            if (inline) retired.get().run(); return null; });
+                f.handler.giveItem(player, item);
+                if (!inline) retired.get().run();
+                retired.get().run(); action.get().run();
+                assertEquals(List.of(item), f.handler.getItems().get(uuid));
+                f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                assertEquals(item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+                assertEquals(null, f.data.getItemStack("FullInventory." + uuid + ".Items.1"));
+                verify(player, never()).getInventory();
+            }
+        }
+    }
+
+    @Test void synchronousRejectionAfterRetirementDoesNotRetainRejectedInput() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        ItemStack item = mock(ItemStack.class); RuntimeException rejection = new RuntimeException("rejected");
+        AtomicReference<Runnable> action = new AtomicReference<>();
+        try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+            scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                    eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                    .thenAnswer(call -> { action.set(call.getArgument(2)); ((Runnable) call.getArgument(3)).run(); throw rejection; });
+            assertEquals(rejection, assertThrows(RuntimeException.class, () -> f.handler.giveItem(player, item)));
+            action.get().run();
+            f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertFalse(f.handler.getItems().containsKey(uuid));
+            assertEquals(null, f.data.get("FullInventory." + uuid));
+            verify(player, never()).getInventory();
+        }
+    }
+
+    @Test void terminalPublicationWaitsForInvocationReturnButNotNativeCallback() throws Exception {
+        for (boolean reject : new boolean[] {false, true}) {
+            Fixture f = createFixture(); Player player = mock(Player.class);
+            UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+            ItemStack item = mock(ItemStack.class); CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1); AtomicReference<Runnable> action = new AtomicReference<>();
+            var invocation = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                    scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                            eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                            .thenAnswer(call -> { action.set(call.getArgument(2)); entered.countDown();
+                                assertTrue(release.await(3, TimeUnit.SECONDS));
+                                if (reject) throw new java.util.concurrent.RejectedExecutionException(); return null; });
+                    if (reject) assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                            () -> f.handler.giveItem(player, item));
+                    else f.handler.giveItem(player, item);
+                }
+            });
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                var shutdown = f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture();
+                assertFalse(shutdown.isDone());
+                verify(f.serverData, never()).saveDataChecked();
+                release.countDown(); invocation.get(3, TimeUnit.SECONDS); shutdown.get(3, TimeUnit.SECONDS);
+                action.get().run();
+                assertEquals(reject ? null : item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+                verify(player, never()).getInventory();
+            } finally { release.countDown(); invocation.get(3, TimeUnit.SECONDS); }
+        }
+    }
+
+    @Test void routineSaveDoesNotStealQueuedOrdinaryInventoryDelivery() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        PlayerInventory inventory = mock(PlayerInventory.class); when(player.getInventory()).thenReturn(inventory);
+        when(inventory.addItem(any(ItemStack[].class))).thenReturn(new HashMap<>());
+        ItemStack item = mock(ItemStack.class); AtomicReference<Runnable> action = new AtomicReference<>();
+        doAnswer(call -> { action.set(call.getArgument(1)); return null; })
+                .when(f.bukkitScheduler).runTask(eq(f.plugin), any(Runnable.class), eq(player));
+        f.handler.giveItem(player, item); f.handler.save();
+        assertEquals(null, f.data.get("FullInventory." + uuid));
+        action.get().run(); action.get().run();
+        verify(inventory, times(1)).addItem(any(ItemStack[].class));
+        f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertEquals(null, f.data.get("FullInventory." + uuid));
+    }
+
+    @Test void queuedOrdinaryInputRemainsOwnedAcrossPendingAndFailedFinalWrite() throws Exception {
+        for (boolean fail : new boolean[] {false, true}) {
+            Fixture f = createFixture(); var publications = deferredPublications(f);
+            Player player = mock(Player.class); UUID uuid = UUID.randomUUID();
+            when(player.getUniqueId()).thenReturn(uuid); ItemStack item = mock(ItemStack.class);
+            AtomicReference<Runnable> action = new AtomicReference<>(), retired = new AtomicReference<>();
+            try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                        eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                        .thenAnswer(call -> { action.set(call.getArgument(2)); retired.set(call.getArgument(3)); return null; });
+                f.handler.giveItem(player, item);
+                var shutdown = f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture();
+                var publication = publications.poll(3, TimeUnit.SECONDS); assertNotNull(publication);
+                assertFalse(shutdown.isDone()); retired.get().run(); action.get().run();
+                ServerData replacement = mock(ServerData.class); when(f.plugin.getServerDataFile()).thenReturn(replacement);
+                if (fail) publication.getValue().completeExceptionally(new java.io.IOException("failed final write"));
+                else publication.getValue().complete(null);
+                if (fail) assertThrows(java.util.concurrent.ExecutionException.class, () -> shutdown.get(3, TimeUnit.SECONDS));
+                else shutdown.get(3, TimeUnit.SECONDS);
+                assertEquals(item, publication.getKey().getItemStack("FullInventory." + uuid + ".Items.0"));
+                verify(replacement, never()).mutateFinalData(any()); verify(player, never()).getInventory();
+                assertTrue(publications.isEmpty());
+                assertThrows(IllegalStateException.class, () -> f.handler.giveItem(player, item));
+            }
+        }
+    }
+
+    @Test void ordinaryRejectedOutcomeBeforeOrAfterReturnTransfersExactlyOnce() throws Exception {
+        for (boolean inline : new boolean[] {true, false}) {
+            Fixture f = createFixture(); Player player = mock(Player.class);
+            UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+            ItemStack item = mock(ItemStack.class);
+            AtomicReference<java.util.function.Consumer<Throwable>> rejected = new AtomicReference<>();
+            try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                        eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                        .thenAnswer(call -> { rejected.set(call.getArgument(4));
+                            if (inline) rejected.get().accept(new IllegalStateException()); return null; });
+                f.handler.giveItem(player, item);
+                rejected.get().accept(new IllegalStateException()); rejected.get().accept(new IllegalStateException());
+                assertEquals(List.of(item), f.handler.getItems().get(uuid));
+                f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                assertEquals(item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+                assertEquals(null, f.data.getItemStack("FullInventory." + uuid + ".Items.1"));
+                verify(player, never()).getInventory();
+            }
+        }
+    }
+
+    @Test void inlineStartedActionThenDispatchThrowNeverReplaysFullInput() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        PlayerInventory inventory = mock(PlayerInventory.class); when(player.getInventory()).thenReturn(inventory);
+        when(inventory.addItem(any(ItemStack[].class))).thenReturn(new HashMap<>());
+        ItemStack item = mock(ItemStack.class); RuntimeException failure = new RuntimeException("after action");
+        try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+            scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                    eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                    .thenAnswer(call -> { ((Runnable) call.getArgument(2)).run(); throw failure; });
+            assertEquals(failure, assertThrows(RuntimeException.class, () -> f.handler.giveItem(player, item)));
+            f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            verify(inventory, times(1)).addItem(any(ItemStack[].class));
+            assertEquals(null, f.data.get("FullInventory." + uuid));
+            assertFalse(f.handler.getItems().containsKey(uuid));
+        }
+    }
+
+    @Test void snapshotCopiedBeforeInvocationSettlementUsesFinalAdmissionOutcome() throws Exception {
+        for (boolean reject : new boolean[] {true, false}) {
+            Fixture f = createFixture(); Player player = mock(Player.class);
+            UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+            ItemStack item = mock(ItemStack.class); CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1); AtomicReference<Runnable> lateAction = new AtomicReference<>();
+            var invocation = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                    scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                            eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                            .thenAnswer(call -> { lateAction.set(call.getArgument(2)); entered.countDown();
+                                assertTrue(release.await(3, TimeUnit.SECONDS));
+                                if (reject) throw new java.util.concurrent.RejectedExecutionException(); return null; });
+                    if (reject) assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                            () -> f.handler.giveItem(player, item));
+                    else f.handler.giveItem(player, item);
+                }
+            });
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                AtomicInteger barriers = new AtomicInteger();
+                try (var futures = mockStatic(java.util.concurrent.CompletableFuture.class,
+                        org.mockito.Mockito.CALLS_REAL_METHODS)) {
+                    futures.when(() -> java.util.concurrent.CompletableFuture.allOf(
+                            any(java.util.concurrent.CompletableFuture[].class))).thenAnswer(call -> {
+                        // publishSnapshot has copied the reservation and collected its signal.
+                        // Settle the actual invocation before allOf can report isDone.
+                        barriers.incrementAndGet(); release.countDown(); invocation.get(3, TimeUnit.SECONDS);
+                        return call.callRealMethod();
+                    });
+                    f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                }
+                assertEquals(1, barriers.get()); lateAction.get().run();
+                assertEquals(reject ? null : item, f.data.getItemStack("FullInventory." + uuid + ".Items.0"));
+                verify(player, never()).getInventory();
+            } finally { release.countDown(); invocation.get(3, TimeUnit.SECONDS); }
+        }
     }
 
 	private Fixture createFixture() {
