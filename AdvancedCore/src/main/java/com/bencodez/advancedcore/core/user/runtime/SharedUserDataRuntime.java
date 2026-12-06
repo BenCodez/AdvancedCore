@@ -16,7 +16,16 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.BooleanSupplier;
+
 import java.util.function.Supplier;
+
+import com.bencodez.advancedcore.AdvancedCorePlugin;
+import com.bencodez.advancedcore.AdvancedCorePlugin.UserStorageOwner;
+import com.bencodez.advancedcore.api.user.UserManager;
+import com.bencodez.advancedcore.api.user.usercache.UserDataManager;
+import com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown;
 
 import com.bencodez.advancedcore.api.user.UserDataFetchMode;
 import com.bencodez.advancedcore.api.user.UserStorage;
@@ -28,6 +37,474 @@ import com.bencodez.simpleapi.sql.data.DataValue;
 
 /** Coordinates one existing cache/queue and its SQL provider; storage work runs on a worker. */
 public final class SharedUserDataRuntime implements AutoCloseable {
+    /** Storage-only admission shared by all runtime generations of one embedding plugin. */
+    public static final class StorageAdmission {
+        private final Object authority;
+        private Object eligibleProvider;
+        private Binding knownBinding;
+        private ProducerShutdown shutdown;
+        private int leases;
+        /** Removed transitions still own their synchronous restoration settlement. */
+        private int retirementSettlements;
+        private boolean rootsClosed, nativeUnconfirmed, terminalClosed;
+        private Transition transition;
+        private final CompletableFuture<Void> drain = new CompletableFuture<>();
+
+        public StorageAdmission(Object authority) { this.authority = Objects.requireNonNull(authority); }
+        /** Unforgeable metadata for one concrete SDK manager/runtime/backend generation. */
+        private record Binding(StorageAdmission cohort, AdvancedCorePlugin plugin, UserManager parent,
+                UserDataManager manager, SharedUserDataRuntime runtime, SqlUserBackend backend, UserStorageOwner owner) {
+            private boolean current(SharedUserDataRuntime expected) {
+                return runtime == expected && plugin.isSharedStorageManager(parent, manager, cohort)
+                        && manager.matchesSharedOperationBinding(runtime, backend, owner);
+            }
+        }
+
+        public synchronized boolean bind(Object proof, AdvancedCorePlugin plugin, UserManager parent,
+                UserDataManager manager, SharedUserDataRuntime runtime, UserStorageOwner owner) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            if (rootsClosed || nativeUnconfirmed || runtime == null || runtime.admission != this || owner == null
+                    || owner.storageType() != UserStorage.MYSQL || owner.mysql() != eligibleProvider
+                    || !plugin.isSharedStorageManager(parent, manager, this)
+                    || !manager.matchesSharedOperationBinding(runtime, runtime.backend, owner)) return false;
+            if (transition != null && !transition.ownedBy(runtime) && !transition.ownedBy(null)) return false;
+            if (knownBinding == null || knownBinding.runtime != runtime || knownBinding.manager != manager
+                    || knownBinding.backend != runtime.backend || knownBinding.owner != owner)
+                knownBinding = new Binding(this, plugin, parent, manager, runtime, runtime.backend, owner);
+            return true;
+        }
+        public synchronized void clearBinding(Object proof) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            knownBinding = null;
+        }
+
+
+        /** Only the embedding plugin's private proof may restore managed-provider eligibility. */
+        public synchronized void managedProvider(Object proof, Object provider) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            eligibleProvider = provider;
+            knownBinding = null;
+        }
+
+        private synchronized OperationLease claim(SharedUserDataRuntime runtime, UserStorageOwner expectedOwner, UserDataManager requester) {
+            Binding binding = knownBinding;
+            if (rootsClosed || nativeUnconfirmed || transition != null || leases == 64 || binding == null
+                    || (requester != null && binding.manager != requester)
+                    || binding.owner != expectedOwner || eligibleProvider != binding.owner.mysql() || !binding.current(runtime)) return null;
+            leases++;
+            return runtime.new OperationLease(binding.owner);
+        }
+
+        public synchronized Transition reserve(SharedUserDataRuntime runtime) {
+            return reserve(runtime, false);
+        }
+        public synchronized Transition reserveClose(SharedUserDataRuntime runtime) {
+            return reserve(runtime, true);
+        }
+        /** Internal manager custody; the private completion identity authorizes metadata restoration only. */
+        public synchronized Transition reserveClose(SharedUserDataRuntime runtime, UserDataManager manager,
+                CompletionStage<Void> completion) {
+            Objects.requireNonNull(manager, "manager");
+            Objects.requireNonNull(completion, "completion");
+            Transition reserved = reserve(runtime, true);
+            reserved.retirementManager = manager;
+            reserved.managerCompletion = completion;
+            return reserved;
+        }
+        private Transition reserve(SharedUserDataRuntime runtime, boolean closing) {
+            if (runtime != null && runtime.storageAdmission() != this)
+                throw new IllegalArgumentException("Runtime belongs to another storage coordinator");
+            if ((rootsClosed && !(closing && lifecycleCloseAllowed())) || transition != null)
+                throw new IllegalStateException("Storage transition unavailable");
+            transition = new Transition(runtime, leases == 0);
+            transition.closing = closing;
+            return transition;
+        }
+        public synchronized void shutdownDecision(Object proof, ProducerShutdown decision) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            if (shutdown != null && shutdown != decision) throw new IllegalStateException("Shutdown decision already installed");
+            shutdown = Objects.requireNonNull(decision, "decision");
+        }
+        private boolean lifecycleCloseAllowed() {
+            return rootsClosed && !terminalClosed && shutdown != null && shutdown.cleanupPermitted();
+        }
+
+        /** Close the old generation only after actual native/platform/executor completion. */
+        public synchronized void finishShutdown(Object proof) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            if (terminalClosed) return;
+            if (!lifecycleCloseAllowed() || nativeUnconfirmed || leases != 0 || transition != null || retirementSettlements != 0)
+                throw new IllegalStateException("Storage generation has not retired normally");
+            terminalClosed = true;
+        }
+
+        public synchronized boolean nativeStateConfirmed() { return !nativeUnconfirmed; }
+        public synchronized boolean isStopping() { return rootsClosed; }
+
+        /** SDK setter participates without holding this monitor over provider I/O. */
+        public void nativeMutation(Object proof, Supplier<?> closingProvider, Runnable mutation) {
+            nativeChange(proof, closingProvider, true, mutation);
+        }
+        public void nativeSetup(Object proof, Runnable setup) {
+            nativeChange(proof, () -> null, false, setup);
+        }
+        private void nativeChange(Object proof, Supplier<?> closingProvider, boolean closing, Runnable mutation) {
+            Transition scope;
+            boolean borrowed;
+            synchronized (this) {
+                if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+                scope = transition;
+                borrowed = scope != null && !scope.retired && !scope.actorExited && !scope.cancelled
+                        && scope.thread == Thread.currentThread() && (scope.runtime == null || scope.runtime.lifecycle.isWriteLockedByCurrentThread());
+            }
+            if (!borrowed) {
+                scope = reserve(null);
+                try { scope.enter(null); }
+                catch (RuntimeException | Error failure) { scope.abort(); throw failure; }
+            }
+            Object retiredProvider = null;
+            try {
+                retiredProvider = closingProvider.get();
+                if (closing) synchronized (this) {
+                    eligibleProvider = null;
+                    knownBinding = null;
+                    if (retiredProvider != null && retiredProvider == scope.preservedProvider)
+                        scope.preservedProviderClosed = true;
+                }
+                mutation.run();
+            } catch (RuntimeException | Error failure) {
+                if (closing && retiredProvider != null) synchronized (this) { nativeUnconfirmed = true; }
+                throw failure;
+            } finally { if (!borrowed) scope.close(); }
+        }
+        /** A maintenance writer can restore only its original, never-closed provider. */
+        public synchronized void restoreProvider(Object proof, Object provider) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            Transition scope = transition;
+            eligibleProvider = scope != null && scope.thread == Thread.currentThread()
+                    && !scope.retired && !scope.actorExited && scope.runtime != null
+                    && scope.runtime.lifecycle.isWriteLockedByCurrentThread() && !nativeUnconfirmed
+                    && provider == scope.preservedProvider && !scope.preservedProviderClosed ? provider : null;
+            knownBinding = eligibleProvider == null ? null : scope.preservedBinding;
+        }
+
+        /** Metadata only; cancellation and observer notification run later, outside lifecycle locks. */
+        public synchronized void closeRoots(Object proof) {
+            if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+            rootsClosed = true;
+        }
+
+        /** Close fresh roots; actual custody is retained until all actors leave. */
+        public CompletionStage<Void> stop(Object proof) {
+            Transition queued;
+            boolean settled;
+            synchronized (this) {
+                if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
+                rootsClosed = true;
+                queued = transition != null && transition.thread == null
+                        && !(transition.closing && lifecycleCloseAllowed()) ? transition : null;
+                settled = leases == 0 && transition == null && retirementSettlements == 0;
+            }
+            if (queued != null) queued.abortForShutdown();
+            if (settled) drain.complete(null);
+            if (drain.isDone()) return drain.minimalCompletionStage();
+            return drain.thenApplyAsync(ignored -> (Void) null).minimalCompletionStage();
+        }
+
+        /** Actual producer settlement, independent of public observation delivery. */
+        public boolean hasQuiesced() { return drain.isDone() && !drain.isCompletedExceptionally(); }
+
+        private void releaseLease() {
+            Transition waiting;
+            boolean settled;
+            synchronized (this) {
+                if (--leases < 0) throw new IllegalStateException("Storage custody underflow");
+                waiting = leases == 0 ? transition : null;
+                settled = rootsClosed && leases == 0 && transition == null && retirementSettlements == 0;
+            }
+            if (waiting != null) waiting.ready.complete(null);
+            if (settled) drain.complete(null);
+        }
+
+        /** One-shot reservation. Readiness is not permission to run a stale or retired task. */
+        public final class Transition implements AutoCloseable {
+            private final SharedUserDataRuntime runtime;
+            private final boolean preservedRetiring;
+            private final Object preservedProvider;
+            private final Binding preservedBinding;
+            private boolean preservedProviderClosed;
+            private final CompletableFuture<Void> ready = new CompletableFuture<>();
+            private Thread thread;
+            private boolean retired, closing, cancelled, actorExited, submitted;
+            private int dispatching;
+            private UserDataManager retirementManager;
+            private CompletionStage<Void> managerCompletion;
+            private final CompletableFuture<Boolean> retirement = new CompletableFuture<>();
+            private final CompletableFuture<Void> closeResult = new CompletableFuture<>();
+            private volatile Throwable closeActorFailure;
+            private final java.util.concurrent.atomic.AtomicReference<Throwable> closeDispatchFailure =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            private Transition(SharedUserDataRuntime runtime, boolean immediate) {
+                this.runtime = runtime;
+                preservedRetiring = runtime != null && runtime.retiring.get();
+                preservedProvider = eligibleProvider;
+                preservedBinding = knownBinding;
+                if (immediate) ready.complete(null);
+            }
+            public CompletionStage<Void> readiness() { return ready.minimalCompletionStage(); }
+            /** Pending observations cannot run dependents on the retiring actor. */
+            public CompletionStage<Boolean> retirement() {
+                if (retirement.isDone()) return retirement.minimalCompletionStage();
+                return retirement.thenApplyAsync(aborted -> aborted).minimalCompletionStage();
+            }
+            private void enter(SharedUserDataRuntime expected) {
+                synchronized (StorageAdmission.this) {
+                    if (runtime != expected || retired || cancelled || transition != this || thread != null
+                            || (rootsClosed && !(closing && lifecycleCloseAllowed())) || leases != 0)
+                        throw new IllegalStateException("Storage reservation is not enterable");
+                    thread = Thread.currentThread();
+                }
+            }
+            private boolean ownedBy(SharedUserDataRuntime expected) {
+                synchronized (StorageAdmission.this) {
+                    return !retired && !actorExited && !cancelled && runtime == expected && thread == Thread.currentThread();
+                }
+            }
+            private void abortForShutdown() {
+                synchronized (StorageAdmission.this) {
+                    if (retired || actorExited || thread != null) return;
+                    cancelled = true;
+                    if (closing && runtime != null && !runtime.closed && !runtime.incompleteShutdown
+                            && !runtime.publicationUnconfirmed) runtime.retiring.set(preservedRetiring);
+                }
+                settleRetirement();
+            }
+            public void abort() { retire(false); }
+            @Override public void close() { retire(true); }
+            private void retire(boolean entered) {
+                synchronized (StorageAdmission.this) {
+                    if (retired || actorExited) return;
+                    if (entered ? thread != Thread.currentThread() : thread != null)
+                        throw new IllegalStateException("Only the actual storage actor may retire its reservation");
+                    if (entered) actorExited = true;
+                    else cancelled = true;
+                }
+                settleRetirement();
+            }
+            private void settleRetirement() {
+                boolean settled, aborted;
+                synchronized (StorageAdmission.this) {
+                    if (retired || dispatching != 0 || !(actorExited || (cancelled && thread == null))) return;
+                    retired = true;
+                    aborted = cancelled && thread == null;
+                    if (transition == this) transition = null;
+                    retirementSettlements++;
+                }
+                try {
+                    if (aborted && retirementManager != null)
+                        retirementManager.restoreSharedRuntimeAfterRevocation(runtime, managerCompletion);
+                } finally {
+                    synchronized (StorageAdmission.this) {
+                        retirementSettlements--;
+                        settled = rootsClosed && leases == 0 && transition == null && retirementSettlements == 0;
+                    }
+                    if (settled) drain.complete(null);
+                }
+                // Public outcomes are outside actual restoration/drain custody.
+                Runnable notifyReady = () -> {
+                    if (!ready.isDone()) ready.completeExceptionally(new IllegalStateException("Storage reservation retired"));
+                };
+                if (isStopping()) {
+                    CompletableFuture.runAsync(notifyReady);
+                    CompletableFuture.runAsync(() -> retirement.complete(aborted));
+                } else {
+                    notifyReady.run();
+                    retirement.complete(aborted);
+                }
+                if (closing) publishCloseResult(aborted);
+            }
+            private void publishCloseResult(boolean aborted) {
+                Throwable failure = closeDispatchFailure.get();
+                Throwable actorFailure = closeActorFailure;
+                if (failure == null) failure = actorFailure;
+                else if (actorFailure != null && actorFailure != failure) failure.addSuppressed(actorFailure);
+                if (failure == null && aborted) failure = new IllegalStateException("Storage reservation retired");
+                if (failure == null) closeResult.complete(null);
+                else closeResult.completeExceptionally(failure);
+            }
+            private void dispatchStorage(Consumer<Runnable> dispatcher, Runnable actor) {
+                synchronized (StorageAdmission.this) {
+                    if (retired || cancelled || (rootsClosed && !(closing && lifecycleCloseAllowed())))
+                        throw new IllegalStateException("Storage dispatch admission is closed");
+                    // Preserve queued-close write fencing, ordered with shutdown revocation.
+                    if (closing && runtime != null) runtime.retiring.set(true);
+                    dispatching++;
+                }
+                try { dispatcher.accept(actor); }
+                catch (RuntimeException | Error failure) {
+                    if (closing) closeDispatchFailure.compareAndSet(null, failure);
+                    throw failure;
+                } finally {
+                    synchronized (StorageAdmission.this) { dispatching--; }
+                    settleRetirement();
+                }
+            }
+            private void claimDispatch(boolean forClose) {
+                synchronized (StorageAdmission.this) {
+                    if (closing != forClose || submitted || retired || cancelled)
+                        throw new IllegalStateException("Storage reservation dispatch is expired or already claimed");
+                    submitted = true;
+                }
+            }
+            public void dispatchReplacement(Consumer<Runnable> dispatcher, Runnable actor) {
+                claimDispatch(false);
+                dispatchStorage(dispatcher, actor);
+            }
+            /** Captures native cleanup in the same actor as runtime retirement. */
+            public CompletionStage<Void> closeRuntime(Executor executor, Runnable nativeCleanup) {
+                var observed = new CompletableFuture<Void>();
+                closeRuntimeInternal(executor, Objects.requireNonNull(nativeCleanup, "nativeCleanup")).whenComplete((ignored, failure) -> {
+                    Runnable publish = () -> {
+                        if (failure == null) observed.complete(null);
+                        else observed.completeExceptionally(failure);
+                    };
+                    if (isStopping()) CompletableFuture.runAsync(publish);
+                    else publish.run();
+                });
+                return observed.minimalCompletionStage();
+            }
+            private CompletionStage<Void> closeRuntime(Executor executor) {
+                return closeRuntimeInternal(executor, null);
+            }
+            private CompletionStage<Void> closeRuntimeInternal(Executor executor, Runnable nativeCleanup) {
+                Objects.requireNonNull(executor, "executor");
+                if (runtime == null) return CompletableFuture.failedStage(
+                        new IllegalStateException("Runtime retirement requires a captured runtime"));
+                try { claimDispatch(true); }
+                catch (RuntimeException failure) { return CompletableFuture.failedStage(failure); }
+
+                ready.whenComplete((ignored, notReady) -> {
+                    if (notReady != null) { closeActorFailure = notReady; return; }
+                    try {
+                        dispatchStorage(executor::execute, () -> {
+                            Throwable failure = null;
+                            boolean entered = false, nativeStarted = false;
+                            try {
+                                enter(runtime);
+                                entered = true;
+                                synchronized (StorageAdmission.this) {
+                                    if (knownBinding != null && knownBinding.runtime == runtime) knownBinding = null;
+                                }
+                                runtime.requestClose(Runnable::run, false).toCompletableFuture().join();
+                                if (nativeCleanup != null) {
+                                    synchronized (StorageAdmission.this) { eligibleProvider = null; knownBinding = null; }
+                                    nativeStarted = true;
+                                    nativeCleanup.run();
+                                }
+                            } catch (Throwable thrown) {
+                                failure = thrown;
+                                if (nativeStarted || runtime.backendCloseStarted && !runtime.closed)
+                                    synchronized (StorageAdmission.this) { nativeUnconfirmed = true; }
+                            } finally {
+                                closeActorFailure = failure;
+                                if (entered) close();
+                            }
+                        });
+                    } catch (RuntimeException | Error failure) {
+                        closeDispatchFailure.compareAndSet(null, failure);
+                        boolean queued;
+                        synchronized (StorageAdmission.this) { queued = thread == null; }
+                        if (queued) abort();
+                    }
+                });
+                return closeResult.minimalCompletionStage();
+            }
+
+            public void replace(SqlUserBackend replacement, Runnable publish) {
+                if (closing || runtime == null) throw new IllegalStateException("Not a captured replacement reservation");
+                enter(runtime);
+                try { runtime.replaceBackend(replacement, publish); }
+                finally { close(); }
+            }
+            public void replace(SqlUserBackend replacement, Consumer<Runnable> publish, Runnable after,
+                    BooleanSupplier committed) {
+                if (closing || runtime == null) throw new IllegalStateException("Not a captured replacement reservation");
+                enter(runtime);
+                try { runtime.replaceBackend(replacement, publish, after, committed); }
+                finally { close(); }
+            }
+        }
+    }
+
+    /** Captured producer custody; observers never own settlement. */
+    public final class OperationLease {
+        private final UserStorageOwner owner;
+        private final CompletableFuture<Void> completion = new CompletableFuture<>();
+        private int frames;
+        private boolean settling, retired;
+        private Throwable failure;
+        private OperationLease(UserStorageOwner owner) { this.owner = owner; }
+        public UserStorageOwner owner() { return owner; }
+        public CompletionStage<Void> completion() { return completion.minimalCompletionStage(); }
+        public void settle(Throwable failure) {
+            synchronized (admission) {
+                if (settling) return;
+                settling = true;
+                this.failure = failure;
+            }
+            retireIfReady();
+        }
+        private void retireIfReady() {
+            synchronized (admission) {
+                if (!settling || frames != 0 || retired) return;
+                retired = true;
+            }
+            admission.releaseLease();
+            if (failure == null) completion.complete(null);
+            else completion.completeExceptionally(failure);
+        }
+        public <T> T withOwner(Function<UserStorageOwner, T> work) {
+            Objects.requireNonNull(work, "work");
+            cacheOwner.requireBlockingAllowed();
+            synchronized (admission) {
+                if (settling || frames == 64) throw new IllegalStateException("Storage operation is settled or busy");
+                frames++;
+            }
+            lifecycle.readLock().lock();
+            try { return work.apply(owner); }
+            finally {
+                lifecycle.readLock().unlock();
+                synchronized (admission) { frames--; }
+                retireIfReady();
+            }
+        }
+    }
+
+    /** Runtime-scoped acquisition; manager entry points additionally prove their requester. */
+    public OperationLease tryBeginOperation(UserStorageOwner expectedOwner) {
+        return tryBeginOperation(expectedOwner, null);
+    }
+
+    /** Manager-scoped admission also proves the requesting manager's registration. */
+    public OperationLease tryBeginOperation(UserStorageOwner expectedOwner, UserDataManager requester) {
+        if (!lifecycle.readLock().tryLock()) return null;
+        try {
+            if (closed || retiring.get()) return null;
+            return admission.claim(this, expectedOwner, requester);
+        } finally { lifecycle.readLock().unlock(); }
+    }
+
+    public StorageAdmission storageAdmission() { return admission; }
+    private StorageAdmission.Transition immediateTransition() {
+        StorageAdmission.Transition current;
+        synchronized (admission) { current = admission.transition; }
+        if (current != null && current.ownedBy(this)) return null;
+        var scope = admission.reserve(this);
+        try { scope.enter(this); return scope; }
+        catch (RuntimeException | Error failure) { scope.abort(); throw failure; }
+    }
+
+
     /** Opaque, writer-bound lifetime for the optional paired route preparation. */
     public final class BindingAdmission {
         private int phase; // 0 preparing, 1 publishing, 2 closed
@@ -54,6 +531,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     }
 
     private final UserCacheOwner cacheOwner;
+    private volatile boolean backendCloseStarted;
+    private final StorageAdmission admission;
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock(true);
     private final ConcurrentHashMap<UUID, UserLockCell> userLocks = new ConcurrentHashMap<>();
 
@@ -70,14 +549,19 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     private volatile SqlUserBackend pendingBackendClose;
     private volatile boolean closed;
     private CompletableFuture<Void> closeAttempt;
+    private CompletionStage<Void> closeRequest;
 
     public SharedUserDataRuntime(SqlUserBackend backend, UserCacheOwner cacheOwner) {
         this.backend = Objects.requireNonNull(backend, "backend");
         this.cacheOwner = Objects.requireNonNull(cacheOwner, "cacheOwner");
+        StorageAdmission shared = cacheOwner.storageAdmission();
+        admission = shared == null ? new StorageAdmission(new Object()) : shared;
         Consumer<Runnable> lifecycleGate = batch -> storageAccess(() -> { batch.run(); return null; });
         BiConsumer<UUID, Runnable> perUserGate = (uuid, batch) -> userAccess(uuid, () -> { batch.run(); return null; });
         BiConsumer<UUID, Runnable> exclusiveUserGate = (uuid, batch) -> userExclusiveAccess(uuid, () -> { batch.run(); return null; });
-        cacheOwner.bindLifecycle(backend, lifecycleGate, perUserGate, exclusiveUserGate);
+        StorageAdmission.Transition bootstrap = immediateTransition();
+        try { cacheOwner.bindLifecycle(backend, lifecycleGate, perUserGate, exclusiveUserGate); }
+        finally { if (bootstrap != null) bootstrap.close(); }
     }
 
     public DataValue read(UUID uuid, String key, UserDataFetchMode mode, HashMap<String, DataValue> temporaryCache, DataValue defaultValue) {
@@ -249,6 +733,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         Objects.requireNonNull(operation, "operation");
         rejectReentrantTransition();
         cacheOwner.requireBlockingAllowed();
+        StorageAdmission.Transition scope = immediateTransition();
         lifecycle.writeLock().lock();
         try {
             requireOpen();
@@ -263,7 +748,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 			}
 		} finally {
 			lifecycle.writeLock().unlock();
-			cacheOwner.dispatchAllNotifications();
+            try { cacheOwner.dispatchAllNotifications(); }
+            finally { if (scope != null) scope.close(); }
 		}
     }
 
@@ -287,13 +773,20 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 	}
 
 	private void replaceBackendInternal(SqlUserBackend replacement, java.util.function.Consumer<Runnable> publishNative,
-			Runnable afterCommit, java.util.function.BooleanSupplier nativePublished, boolean prepareBinding) {
-		rejectReentrantTransition();
-		cacheOwner.requireBlockingAllowed();
+            Runnable afterCommit, java.util.function.BooleanSupplier nativePublished, boolean prepareBinding) {
+        rejectReentrantTransition();
+        cacheOwner.requireBlockingAllowed();
 		Objects.requireNonNull(replacement, "replacement");
 		Objects.requireNonNull(publishNative, "publishNative");
 		Objects.requireNonNull(afterCommit, "afterCommit");
 		Objects.requireNonNull(nativePublished, "nativePublished");
+        StorageAdmission.Transition scope = immediateTransition();
+        try { replaceBackendReserved(replacement, publishNative, afterCommit, nativePublished, prepareBinding); }
+        finally { if (scope != null) scope.close(); }
+    }
+
+    private void replaceBackendReserved(SqlUserBackend replacement, Consumer<Runnable> publishNative,
+            Runnable afterCommit, BooleanSupplier nativePublished, boolean prepareBinding) {
 		boolean[] generationReplaced = { false };
 		boolean publicationAttempted = false;
 		BindingAdmission admission = new BindingAdmission(replacement);
@@ -365,7 +858,11 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     private void retryPendingBackendClose() {
         SqlUserBackend pending = pendingBackendClose;
         if (pending == null) return;
-        pending.close();
+        try { pending.close(); }
+        catch (RuntimeException | Error failure) {
+            synchronized (admission) { admission.nativeUnconfirmed = true; }
+            throw failure;
+        }
         pendingBackendClose = null;
     }
 
@@ -394,8 +891,10 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 
     /** Fence fresh admissions without closing owners or revoking admitted reentrant work. */
     public void retainForIncompleteShutdown() {
-        incompleteShutdown = true;
-        retiring.set(true);
+        synchronized (admission) {
+            incompleteShutdown = true;
+            retiring.set(true);
+        }
     }
 
 	/** Admit a native bulk operation for the life of its provider access. */
@@ -405,8 +904,52 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 	}
 
     public CompletionStage<Void> closeAsync(Executor executor) {
+        var observed = new CompletableFuture<Void>();
+        requestClose(executor, false).whenComplete((ignored, failure) -> {
+            Runnable publish = () -> {
+                if (failure == null) observed.complete(null);
+                else observed.completeExceptionally(failure);
+            };
+            if (admission.isStopping()) CompletableFuture.runAsync(publish);
+            else publish.run();
+        });
+        return observed.minimalCompletionStage();
+    }
+
+    private CompletionStage<Void> requestClose(Executor executor, boolean synchronous) {
         Objects.requireNonNull(executor, "executor");
         rejectReentrantTransition();
+        if (publicationUnconfirmed || incompleteShutdown) return CompletableFuture.failedStage(
+                new IllegalStateException("Storage publication is unconfirmed; retaining owners until restart"));
+        StorageAdmission.Transition current;
+        synchronized (admission) { current = admission.transition; }
+        if (current != null && current.ownedBy(this)) return closeAsyncUnderReservation(executor);
+        StorageAdmission.Transition scope;
+        CompletableFuture<Void> result;
+        synchronized (closeLock) {
+            synchronized (admission) {
+                if (closed) return CompletableFuture.completedStage(null);
+                if (synchronous && admission.leases != 0) return CompletableFuture.failedStage(
+                        new IllegalStateException("Storage operation is still admitted"));
+                if (closeRequest != null && !closeRequest.toCompletableFuture().isCompletedExceptionally()) return closeRequest;
+                try { scope = admission.reserveClose(this); }
+                catch (RuntimeException failure) { return CompletableFuture.failedStage(failure); }
+                result = new CompletableFuture<>();
+                closeRequest = result.minimalCompletionStage();
+            }
+        }
+        scope.readiness().whenComplete((ready, rejected) -> {
+            if (rejected != null) { result.completeExceptionally(rejected); return; }
+            scope.closeRuntime(executor).whenComplete((ignored, failure) -> {
+                if (failure == null) result.complete(null);
+                else result.completeExceptionally(failure);
+            });
+        });
+        return result.minimalCompletionStage();
+    }
+
+    private CompletionStage<Void> closeAsyncUnderReservation(Executor executor) {
+        Objects.requireNonNull(executor, "executor");
         if (publicationUnconfirmed || incompleteShutdown) return CompletableFuture.failedFuture(
                 new IllegalStateException("Storage publication is unconfirmed; retaining owners until restart"));
         CompletableFuture<Void> result;
@@ -430,6 +973,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 							cacheOwner.clearAfterFlush();
 							cacheOwner.shutdown();
 							retryPendingBackendClose();
+                            backendCloseStarted = true;
 							backend.close();
                             closed = true;
                         }
@@ -451,7 +995,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     public void close() {
         if (closed) return;
         cacheOwner.requireBlockingAllowed();
-        try { closeAsync(Runnable::run).toCompletableFuture().join(); }
+        try { requestClose(Runnable::run, true).toCompletableFuture().join(); }
         catch (CompletionException failure) {
             if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
             if (failure.getCause() instanceof Error error) throw error;
@@ -461,10 +1005,10 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 
     private <T> T access(Supplier<T> operation) {
         boolean admitted = lifecycle.getReadHoldCount() > 0 || lifecycle.isWriteLockedByCurrentThread();
-        if (!admitted) requireOpen();
+        if (!admitted) requireFreshAdmission();
         lifecycle.readLock().lock();
         try {
-            if (!admitted) requireOpen();
+            if (!admitted) requireFreshAdmission();
             return operation.get();
         } finally { lifecycle.readLock().unlock(); }
     }
@@ -510,6 +1054,14 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     private DataValue find(List<Column> row, String key, DataValue defaultValue) {
         if (row != null) for (Column column : row) if (column.getName().equals(key)) return column.getValue() == null ? defaultValue : column.getValue();
         return defaultValue;
+    }
+
+    private void requireFreshAdmission() {
+        synchronized (admission) {
+            if (admission.terminalClosed || (admission.shutdown != null && !admission.shutdown.cleanupPermitted()))
+                throw new IllegalStateException("Storage producer admission is closed");
+        }
+        requireOpen();
     }
 
     private void requireOpen() {

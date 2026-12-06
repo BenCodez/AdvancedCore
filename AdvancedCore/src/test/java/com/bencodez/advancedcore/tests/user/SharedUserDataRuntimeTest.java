@@ -3,6 +3,7 @@ package com.bencodez.advancedcore.tests.user;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -149,7 +150,46 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
-    void queuedCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
+    void backendCloseFailureRetainsUnconfirmedNativeCustody() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("synthetic backend close uncertainty")).when(backend).close();
+        var close = runtime.closeAsync(Runnable::run);
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> close.toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertFalse(runtime.storageAdmission().nativeStateConfirmed());
+        assertFalse(runtime.isClosed());
+    }
+
+    @Test
+    void incompleteRetentionAfterCloseDispatchPreventsBackendRetirement() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        var queued = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        var close = runtime.closeAsync(queued::set);
+        var beforeWriter = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            beforeWriter.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        }).when(cache).requireBlockingAllowed();
+        Thread writer = new Thread(queued.get(), "retirement-before-write-admission");
+        try {
+            writer.start(); assertTrue(beforeWriter.await(5, TimeUnit.SECONDS));
+            runtime.retainForIncompleteShutdown();
+            release.countDown(); writer.join(5000); assertFalse(writer.isAlive());
+            assertThrows(java.util.concurrent.ExecutionException.class, () -> close.toCompletableFuture().get(5, TimeUnit.SECONDS));
+            org.mockito.Mockito.verify(backend, org.mockito.Mockito.never()).close();
+            assertTrue(backend.isOpen());
+        } finally { release.countDown(); writer.join(5000); }
+    }
+
+    @Test
+    void concurrentCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
         SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
         when(predecessor.isOpen()).thenReturn(true);
         when(replacement.isOpen()).thenReturn(true);
@@ -174,13 +214,15 @@ class SharedUserDataRuntimeTest {
             writer.start();
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             var close = runtime.closeAsync(queued::set);
+            assertNull(queued.get(), "a competing transition must reject before writer submission");
+            assertTrue(close.toCompletableFuture().isCompletedExceptionally());
             release.countDown();
             writer.join(5000);
             assertFalse(writer.isAlive());
             assertTrue(writerFailure.get() instanceof IllegalStateException);
-            queued.get().run();
-            assertTrue(close.toCompletableFuture().isCompletedExceptionally(),
-                    "queued close must recheck uncertain publication under its writer admission");
+            assertTrue(runtime.closeAsync(queued::set).toCompletableFuture().isCompletedExceptionally(),
+                    "a later close must still reject unconfirmed publication");
+            assertNull(queued.get());
             verify(predecessor, never()).close();
             verify(replacement, never()).close();
         } finally { release.countDown(); writer.join(5000); }

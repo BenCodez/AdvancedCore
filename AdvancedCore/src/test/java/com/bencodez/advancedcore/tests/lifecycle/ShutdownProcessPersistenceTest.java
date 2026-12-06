@@ -60,7 +60,7 @@ class ShutdownProcessPersistenceTest {
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[0]);
             boolean blocked = args[1].equals("blocked");
-            var plugin = mock(AdvancedCorePlugin.class);
+            var plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
             when(plugin.isLoadServerData()).thenReturn(true);
             var owner = mock(ServerData.class);
             when(plugin.getLogger()).thenReturn(Logger.getLogger("shutdown-fixture"));

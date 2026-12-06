@@ -107,9 +107,21 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				if (!advancedCoreShutdownStarted) return;
 				throw new IllegalStateException("Previous ServerData shutdown has not finished");
 			}
+            var existingStorage = storageAdmission;
+            if (userStorageNativeCloseUnconfirmed || (existingStorage != null && !existingStorage.nativeStateConfirmed()))
+                throw new IllegalStateException("Native user storage ownership is unconfirmed; restart required");
+            boolean previousGeneration = serverDataOwnership != null;
 			try {
 				serverDataOwnership = com.bencodez.advancedcore.lifecycle.ServerDataOwnership.acquire(
 						new File(getDataFolder(), "ServerData.yml").toPath());
+                // A fresh native-file admission follows actual predecessor publication/executor retirement.
+                if (previousGeneration) {
+                    storageAdmission = null;
+                    storageAdmissionAuthority = null;
+                    producerShutdown = null;
+                    userStorageShutdownManager = null;
+                    userStorageShutdownManagerCaptured = false;
+                }
 				advancedCoreShutdownStarted = false;
 				advancedCoreEnableStarted = false;
 				serverDataStartupRejected = false;
@@ -130,8 +142,13 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	/** Internal lifecycle fence, independent of consumer shutdown-hook overrides. */
 	public final void releaseServerDataOwnershipAfter(CompletionStage<Void> completion) {
 		com.bencodez.advancedcore.lifecycle.ServerDataOwnership ownership;
-		synchronized (lifecycleLock) { ownership = serverDataOwnership; }
-		if (ownership != null) ownership.releaseAfter(completion);
+        com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission captured;
+        Object proof;
+        synchronized (lifecycleLock) {
+            ownership = serverDataOwnership; captured = storageAdmission; proof = storageAdmissionAuthority;
+        }
+        if (ownership != null) ownership.releaseAfter(captured == null ? completion
+                : completion.thenRun(() -> captured.finishShutdown(proof)));
 	}
 
 	private void cleanUpFailedStartup(Throwable failure) {
@@ -254,6 +271,27 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		}
 	}
 	private volatile UserStorageOwner nativeUserStorageOwner;
+    private volatile com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown producerShutdown;
+    private volatile Object storageAdmissionAuthority;
+    private volatile com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission storageAdmission;
+
+    /** Stable for this plugin lifetime, including manager replacement. */
+    public com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission getSharedUserStorageAdmission() {
+        synchronized (lifecycleLock) {
+            if (storageAdmission == null) {
+                storageAdmissionAuthority = new Object();
+                storageAdmission = new com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission(storageAdmissionAuthority);
+            }
+            return storageAdmission;
+        }
+    }
+
+    private void managedUserStorageProvider() {
+        getSharedUserStorageAdmission().managedProvider(storageAdmissionAuthority,
+                nativeUserStorageOwner != null && nativeUserStorageOwner.storageType() == UserStorage.MYSQL
+                        && nativeUserStorageOwner.mysql() == mysql ? mysql : null);
+    }
+
 	/** Native owners that could not be closed after an otherwise successful replacement. */
 	private final Object pendingNativeUserStorageCloseLock = new Object();
 	private final ArrayList<NativeUserStorageClose> pendingNativeUserStorageCloses = new ArrayList<>();
@@ -261,6 +299,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private volatile ReloadAttempt userStorageReloadAttempt;
 	private volatile ReloadAttempt configReloadAttempt;
 	private volatile boolean userStorageShutdownIncomplete;
+    private volatile boolean userStorageNativeCloseUnconfirmed;
 	/**
 	 * Storage-backed tab completion cannot enumerate the user provider on the
 	 * Bukkit thread during a shared-storage replacement. Keep at most one
@@ -408,8 +447,66 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	 * 
 	 * @param userManager the user manager to set
 	 */
-	@Setter
-	private UserManager userManager;
+	private volatile UserManager userManager;
+
+    /** Metadata snapshot for cleanup, independent of later legacy field assignment. */
+    private UserManager userStorageShutdownManager;
+    private boolean userStorageShutdownManagerCaptured;
+    public final UserManager getUserStorageShutdownManager() {
+        synchronized (lifecycleLock) {
+            if (!advancedCoreShutdownStarted) return getLoadedUserManager();
+            if (!userStorageShutdownManagerCaptured) {
+                userStorageShutdownManager = getLoadedUserManager();
+                userStorageShutdownManagerCaptured = true;
+            }
+            return userStorageShutdownManager;
+        }
+    }
+
+    /** Preserve quiet legacy assignment after cleanup has captured its storage owner. */
+    public void setUserManager(UserManager manager) {
+        synchronized (lifecycleLock) {
+            if (userManager == manager) return;
+            if (advancedCoreShutdownStarted) { userManager = manager; return; }
+        }
+        var admission = getSharedUserStorageAdmission();
+        try {
+            admission.nativeSetup(storageAdmissionAuthority, () -> {
+                synchronized (lifecycleLock) {
+                    if (!advancedCoreShutdownStarted) {
+                        admission.clearBinding(storageAdmissionAuthority);
+                        userStorageShutdownManagerCaptured = false;
+                    }
+                    userManager = manager;
+                    if (!advancedCoreShutdownStarted && manager != null && manager.getClass() == UserManager.class
+                            && manager.getDataManager() != null) manager.getDataManager().refreshSharedOperationBinding();
+                }
+            });
+        } catch (IllegalStateException rejected) {
+            synchronized (lifecycleLock) {
+                if (!advancedCoreShutdownStarted) throw rejected;
+                userManager = manager;
+            }
+        }
+    }
+
+    /** Closed SDK metadata; custom manager getters are not invoked by optional admission. */
+    public final boolean isSharedStorageManager(UserManager parent, UserDataManager manager,
+            com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission cohort) {
+        return storageAdmission == cohort && parent != null && parent.getClass() == UserManager.class && userManager == parent
+                && parent.getDataManager() == manager;
+    }
+
+    /** Mint only an opaque proof for the actual coherent SDK binding. */
+    public final void registerSharedStorageBinding(UserDataManager manager,
+            com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime runtime) {
+        synchronized (lifecycleLock) {
+            var admission = getSharedUserStorageAdmission();
+            UserStorageOwner owner = nativeUserStorageOwner;
+            if (isSharedStorageManager(userManager, manager, admission) && owner != null && owner.mysql() == mysql)
+                admission.bind(storageAdmissionAuthority, this, userManager, manager, runtime, owner);
+        }
+    }
 
 	private ArrayList<UserStartup> userStartup = new ArrayList<>();
 
@@ -688,6 +785,9 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		database = activeDatabase;
 		// Publish the coherent owner only after both legacy provider fields match it.
 		nativeUserStorageOwner = activeOwner;
+        getSharedUserStorageAdmission().restoreProvider(storageAdmissionAuthority, activeMysql);
+        if (userManager != null && userManager.getClass() == UserManager.class && userManager.getDataManager() != null)
+            userManager.getDataManager().refreshSharedOperationBinding();
 		return temporary;
 	}
 
@@ -1202,6 +1302,11 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			throw new IllegalArgumentException("User storage must be SQLITE or MYSQL");
 		}
 		requireUserStorageMaintenanceWindow();
+        var admission = getSharedUserStorageAdmission();
+        admission.nativeSetup(storageAdmissionAuthority, () -> loadUserAPIReserved(storageType));
+    }
+
+    private void loadUserAPIReserved(UserStorage storageType) {
 		if (storageType.equals(UserStorage.SQLITE)) {
 			ArrayList<Column> columns = new ArrayList<>();
 			Column key = new Column("uuid", DataType.STRING);
@@ -1222,6 +1327,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			}
 
 		}
+        managedUserStorageProvider();
 	}
 
 	/**
@@ -1444,19 +1550,16 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		long startedNanos = System.nanoTime();
 		synchronized (lifecycleLock) {
 			if (advancedCoreShutdownStarted || serverDataStartupRejected) return;
+            userStorageShutdownManager = getUserStorageShutdownManager();
+            userStorageShutdownManagerCaptured = true;
 			advancedCoreShutdownStarted = true;
+            getSharedUserStorageAdmission().closeRoots(storageAdmissionAuthority);
 		}
-		ReloadAttempt reload = userStorageReloadAttempt, config = configReloadAttempt;
-		if (reload != null) reload.stop();
-		if (config != null) config.stop();
-		if (userStorageShutdownIncomplete || (reload != null && (!reload.drained.isDone() || reload.preparedOwner))
-				|| (config != null && !config.drained.isDone())) {
-			userStorageShutdownIncomplete = true;
-			if (reload != null && reload.manager != null) reload.manager.retainSharedRuntimeForIncompleteShutdown();
-			if (config != null && config.manager != null) config.manager.retainSharedRuntimeForIncompleteShutdown();
-			getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
-			return;
-		}
+        if (!captureSharedUserStorageShutdown().cleanupPermitted()) {
+            getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
+            new com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle(this).shutdown(startedNanos);
+            return;
+        }
 		try {
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			var presence = playerPresenceService;
@@ -1476,6 +1579,51 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			finally { if (javaPlugin == this) javaPlugin = null; }
 		}
 	}
+
+
+    /** One irreversible early/terminal decision; eventual drain never authorizes late platform cleanup. */
+    public com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown captureSharedUserStorageShutdown() {
+        var captured = producerShutdown;
+        if (captured != null) return captured;
+        com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission admission;
+        synchronized (lifecycleLock) {
+            if (!advancedCoreShutdownStarted) {
+                userStorageShutdownManager = getUserStorageShutdownManager();
+                userStorageShutdownManagerCaptured = true;
+            }
+            advancedCoreShutdownStarted = true;
+            admission = getSharedUserStorageAdmission();
+            admission.closeRoots(storageAdmissionAuthority);
+        }
+        ReloadAttempt reload = userStorageReloadAttempt, config = configReloadAttempt;
+        if (reload != null) reload.stop();
+        if (config != null) config.stop();
+        var privateDrain = CompletableFuture.allOf(
+                reload == null ? CompletableFuture.completedFuture(null) : reload.drained,
+                config == null ? CompletableFuture.completedFuture(null) : config.drained);
+        var actual = CompletableFuture.allOf(admission.stop(storageAdmissionAuthority).toCompletableFuture(), privateDrain);
+        boolean permitted = admission.hasQuiesced() && privateDrain.isDone() && !privateDrain.isCompletedExceptionally()
+                && !userStorageShutdownIncomplete && !userStorageNativeCloseUnconfirmed
+                && admission.nativeStateConfirmed() && (reload == null || !reload.preparedOwner);
+        synchronized (lifecycleLock) {
+            if (producerShutdown == null) {
+                var decision = new com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown(
+                        permitted ? CompletableFuture.completedStage(null) : actual.minimalCompletionStage(), permitted);
+                admission.shutdownDecision(storageAdmissionAuthority, decision);
+                userStorageShutdownIncomplete = !permitted;
+                producerShutdown = decision;
+            }
+            captured = producerShutdown;
+        }
+        if (!captured.cleanupPermitted()) {
+            if (reload != null && reload.manager != null) reload.manager.retainSharedRuntimeForIncompleteShutdown();
+            if (config != null && config.manager != null) config.manager.retainSharedRuntimeForIncompleteShutdown();
+            UserManager users = getUserStorageShutdownManager();
+            if (users != null && users.getDataManager() != null)
+                users.getDataManager().retainSharedRuntimeForIncompleteShutdown();
+        }
+        return captured;
+    }
 
 	/**
 	 * Gives a plugin one asynchronous admission boundary before native user
@@ -1990,11 +2138,14 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 					|| nativeUserStorageOwner != attempt.predecessor || users == null
 					|| users.getDataManager() != attempt.manager)
 				throw new IllegalStateException("User storage predecessor changed during reload preparation");
+            getSharedUserStorageAdmission().managedProvider(storageAdmissionAuthority, null);
 			mysql = replacement.mysql();
 			database = replacement.database();
 			nativeUserStorageOwner = preparedOwner;
 			attempt.committed = true;
 			routeCommit.run();
+            managedUserStorageProvider();
+            attempt.manager.refreshSharedOperationBinding();
 			attempt.preparedOwner = false;
 			attempt.retainedReplacement = null;
 		}
@@ -2005,6 +2156,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		NativeUserStorageClose retired = new NativeUserStorageClose(previousMysql, previousDatabase);
 		Throwable closeFailure = retired.close();
 		if (closeFailure == null) return;
+        // A later retry cannot retroactively certify this predecessor's actual executor drain.
+        userStorageNativeCloseUnconfirmed = true;
 		debug(closeFailure);
 		synchronized (pendingNativeUserStorageCloseLock) { pendingNativeUserStorageCloses.add(retired); }
 	}
@@ -2143,12 +2296,16 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	 * @param mysql the mysql connection to set
 	 */
 	public void setMysql(MySQL mysql) {
-		if (this.mysql != null) {
-			this.mysql.close();
-			this.mysql = null;
-		}
-		this.mysql = mysql;
-		if (mysql != null) nativeUserStorageOwner = new UserStorageOwner(UserStorage.MYSQL, mysql, null);
+        var admission = getSharedUserStorageAdmission();
+        synchronized (admission) { if (mysql == null && this.mysql == null) return; }
+        admission.nativeMutation(storageAdmissionAuthority, () -> this.mysql, () -> {
+            if (this.mysql != null) {
+                this.mysql.close();
+                this.mysql = null;
+            }
+            this.mysql = mysql;
+            if (mysql != null) nativeUserStorageOwner = new UserStorageOwner(UserStorage.MYSQL, mysql, null);
+        });
 	}
 
 	/**

@@ -65,6 +65,9 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     private final java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> asynchronousOwnerClose =
             new java.util.concurrent.atomic.AtomicReference<>();
 
+    private final FullInventoryHandler shutdownInventory;
+    private boolean overflowPrepared;
+
     public BukkitRuntimePlatform(AdvancedCorePlugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         rewardHandler = plugin.getRewardHandler();
@@ -76,10 +79,11 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         TimeChecker checker = plugin.getTimeChecker();
         if (checker != null) addExecutor(owners, checker.getTimer());
         FullInventoryHandler inventory = plugin.getFullInventoryHandler();
+        shutdownInventory = inventory;
         if (inventory != null) addExecutor(owners, inventory.getTimer());
         if (plugin.getPermissionHandler() != null) addExecutor(owners, plugin.getPermissionHandler().getTimer());
         if (rewardHandler != null) addExecutor(owners, rewardHandler.getDelayedTimer());
-        UserManager users = plugin.getLoadedUserManager();
+        UserManager users = plugin.getUserStorageShutdownManager();
         if (users != null && users.getDataManager() != null) addExecutor(owners, users.getDataManager().getTimer());
         // Keep the same non-creating snapshot for retirement that was used to
         // discover the native executor owners.  Shutdown may clear the plugin's
@@ -94,6 +98,19 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     private static void addExecutor(IdentityHashMap<ScheduledExecutorService, Boolean> owners,
             ScheduledExecutorService executor) {
         if (executor != null) owners.put(executor, Boolean.TRUE);
+    }
+
+    @Override public synchronized void prepareOverflowShutdown() {
+        if (overflowPrepared) return;
+        overflowPrepared = true;
+        inventoryPersistence = shutdownInventory == null ? CompletableFuture.completedStage(null)
+                : shutdownInventory.prepareShutdownAsync(persistenceWorker);
+        finalPublicationOrder = inventoryPersistence;
+        observePersistence("full inventory snapshot", inventoryPersistence);
+    }
+
+    @Override public ProducerShutdown producerShutdown() {
+        return plugin.captureSharedUserStorageShutdown();
     }
 
     @Override public void beginShutdown(LongSupplier remainingNanos) {
@@ -115,13 +132,11 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     }
 
     @Override public List<Cleanup> beforeExecutorShutdown() {
+        if (!producerShutdown().cleanupPermitted()) return List.of();
         return List.of(
                 new Cleanup("full inventory handler", () -> {
-                    inventoryPersistence = finalPersistence("full inventory snapshot", executor -> {
-                        FullInventoryHandler handler = plugin.getFullInventoryHandler();
-                        return handler == null ? CompletableFuture.completedFuture(null)
-                                : Objects.requireNonNull(handler.shutdownAsync(executor), "inventory persistence");
-                    });
+                    prepareOverflowShutdown();
+                    if (shutdownInventory != null) shutdownInventory.shutdownAsync(persistenceWorker);
                 }),
                 new Cleanup("Javascript engine", () -> {
                     if (plugin.getOptions() != null && plugin.getOptions().isJavascriptEngineEnabled()) {
@@ -187,6 +202,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
 	}
 
     @Override public List<Cleanup> afterExecutorShutdown() {
+        if (!producerShutdown().cleanupPermitted()) return List.of();
         return List.of(
                 new Cleanup("plugin unload hook", () -> {
                     try {
@@ -481,7 +497,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     }
 
     private void releaseNativeOwnership() {
-        if (!plugin.hasServerDataOwnership()) return;
+        if (!producerShutdown().cleanupPermitted() || !plugin.hasServerDataOwnership()) return;
         CompletableFuture<Void> settled = CompletableFuture.allOf(finalFilePersistence(), consumerPreparationCompletion,
                 userStorageRetirement.toCompletableFuture(), persistenceWorkerTermination, unloadHookCompletion,
                 shutdownHookCompletion);
@@ -559,6 +575,11 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
 
     /** A provider close can itself block in JDBC even when no manager worker remains. */
     private CompletionStage<Void> closeUserStorageOwnerAsync(UserStorageAdmission admission) {
+        if (!producerShutdown().cleanupPermitted()
+                || !plugin.getSharedUserStorageAdmission().nativeStateConfirmed()
+                || admission.manager() != null && admission.manager().hasSharedRuntimeLifecycle())
+            return CompletableFuture.failedStage(new IllegalStateException(
+                    "Storage retirement remains unconfirmed; retaining native owner"));
         CompletableFuture<Void> completion = new CompletableFuture<>();
         while (true) {
             CompletableFuture<Void> active = asynchronousOwnerClose.get();

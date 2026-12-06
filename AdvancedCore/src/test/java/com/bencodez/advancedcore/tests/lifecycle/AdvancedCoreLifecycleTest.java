@@ -38,7 +38,7 @@ public class AdvancedCoreLifecycleTest {
 
 	@Test
 	public void shutdownCoordinatesExecutorsAndInventoryPersistence() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
 		ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
 		ScheduledExecutorService loginTimer = mock(ScheduledExecutorService.class);

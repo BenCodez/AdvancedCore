@@ -109,6 +109,8 @@ class SharedCacheBindingRegressionTest {
 
     @Test void legacyCachePopulationPublishesOnlyAfterSharedAdmission() throws Exception {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(plugin.getSharedUserStorageAdmission()).thenReturn(
+                new SharedUserDataRuntime.StorageAdmission(new Object()));
         when(plugin.getNativeUserStorageOwner()).thenReturn(null);
         UserDataManager manager = new UserDataManager(plugin);
         manager.getTimer().shutdownNow();
@@ -145,6 +147,8 @@ class SharedCacheBindingRegressionTest {
 
     @Test void preBindingCachePopulationBlocksSharedTransitionAdmission() throws Exception {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(plugin.getSharedUserStorageAdmission()).thenReturn(
+                new SharedUserDataRuntime.StorageAdmission(new Object()));
         when(plugin.getNativeUserStorageOwner()).thenReturn(null);
         UserDataManager manager = new UserDataManager(plugin);
         manager.getTimer().shutdownNow();
@@ -874,6 +878,8 @@ class SharedCacheBindingRegressionTest {
 
     @Test void failedManagerWideClearReopensEveryStillMappedCache() {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(plugin.getSharedUserStorageAdmission()).thenReturn(
+                new SharedUserDataRuntime.StorageAdmission(new Object()));
         when(plugin.getNativeUserStorageOwner()).thenReturn(null);
         UserDataManager manager = new UserDataManager(plugin);
         manager.getTimer().shutdownNow();
@@ -899,6 +905,8 @@ class SharedCacheBindingRegressionTest {
 
     @Test void failedPerUserRemovalReopensTheMappedCache() {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(plugin.getSharedUserStorageAdmission()).thenReturn(
+                new SharedUserDataRuntime.StorageAdmission(new Object()));
         when(plugin.getNativeUserStorageOwner()).thenReturn(null);
         UserDataManager manager = new UserDataManager(plugin);
         manager.getTimer().shutdownNow();
@@ -963,6 +971,8 @@ class SharedCacheBindingRegressionTest {
         final ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
 
         Fixture() throws Exception {
+            org.mockito.Mockito.when(plugin.getSharedUserStorageAdmission()).thenReturn(
+                    new SharedUserDataRuntime.StorageAdmission(new Object()));
 			when(plugin.isEnabled()).thenReturn(true);
             when(plugin.getNativeUserStorageOwner()).thenReturn(null);
             when(plugin.getStorageType()).thenReturn(UserStorage.SQLITE);
