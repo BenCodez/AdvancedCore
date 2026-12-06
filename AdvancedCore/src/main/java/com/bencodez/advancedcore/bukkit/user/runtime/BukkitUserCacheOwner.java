@@ -86,8 +86,6 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
 
         manager.beginSharedBindingTransition();
         try {
-            if (backend instanceof com.bencodez.advancedcore.bukkit.user.storage.BukkitSqlUserBackend bridge)
-                bridge.bindRegisteredSchemaOwner(manager);
             manager.bindSharedCacheInitializer(cacheInitializer);
             manager.bindSharedCacheRemovalListener(cacheRemovalListener);
             manager.bindSharedSqlBackend(backend, gate, perUserGate, perUserExclusiveGate);
@@ -112,15 +110,13 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
 
     @Override public synchronized void bindBackend(SqlUserBackend backend) {
         Objects.requireNonNull(backend, "backend");
-        if (backend instanceof com.bencodez.advancedcore.bukkit.user.storage.BukkitSqlUserBackend bridge)
-            bridge.bindRegisteredSchemaOwner(manager);
         manager.bindSharedCacheInitializer(cacheInitializer);
         manager.bindSharedCacheRemovalListener(cacheRemovalListener);
-        this.backend = backend;
         BiConsumer<UUID, Runnable> perUser = userGate;
         if (perUser != null) manager.bindSharedSqlBackend(backend, flushGate, perUser,
                 exclusiveUserGate == null ? perUser : exclusiveUserGate);
         else if (flushGate != null) manager.bindSharedSqlBackend(backend, flushGate);
+        this.backend = backend;
         manager.advanceSharedUserDataNotificationGeneration();
     }
 
@@ -129,7 +125,6 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
         admission.validatePreparation(replacement);
         if (!(replacement instanceof com.bencodez.advancedcore.bukkit.user.storage.BukkitSqlUserBackend nativeBackend))
             throw new IllegalArgumentException("Paired native publication requires a Bukkit native backend");
-        nativeBackend.bindRegisteredSchemaOwner(manager);
         manager.bindSharedCacheInitializer(cacheInitializer);
         manager.bindSharedCacheRemovalListener(cacheRemovalListener);
         Consumer<Runnable> global = Objects.requireNonNull(flushGate, "lifecycle is not bound");

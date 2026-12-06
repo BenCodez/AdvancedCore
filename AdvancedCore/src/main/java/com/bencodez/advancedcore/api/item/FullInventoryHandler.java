@@ -151,11 +151,12 @@ public class FullInventoryHandler {
 
 	private void scheduleItemDelivery(Player player, ItemStack[] item, CompletableFuture<Void> completion,
 			BooleanSupplier eligibility) {
-		if (player == null || item == null || item.length == 0) {
+		if (player == null || item == null || item.length == 0
+				|| java.util.Arrays.stream(item).allMatch(java.util.Objects::isNull)) {
 			if (completion != null) completion.complete(null);
 			return;
 		}
-		if (shuttingDown.get() && (completion != null || deliveryLock.getReadHoldCount() == 0)) {
+		if (shuttingDown.get()) {
 			if (completion == null) throw new IllegalStateException("Full-inventory handler is shutting down");
 			completion.completeExceptionally(AdvancedCoreUser.replayActionNotStarted(
 					"Full-inventory handler is shutting down before item delivery"));
@@ -178,13 +179,11 @@ public class FullInventoryHandler {
 		ReservedOverflow ordinary = completion == null ? new ReservedOverflow(playerId,
 				java.util.Arrays.asList(itemsToGive), new CompletableFuture<>()) : null;
 		if (ordinary != null) {
-			boolean entered = deliveryLock.getReadHoldCount() != 0;
-			if (shuttingDown.get() && !entered) throw new IllegalStateException("Full-inventory handler is shutting down");
-			deliveryLock.readLock().lock();
-			try {
-				if (shuttingDown.get() && !entered) throw new IllegalStateException("Full-inventory handler is shutting down");
+			// Admission shares only the short seal monitor, never the file-write barrier.
+			synchronized (shutdownPersistence) {
+				if (shuttingDown.get()) throw new IllegalStateException("Full-inventory handler is shutting down");
 				replayOverflowReservations.put(ordinaryId, ordinary);
-			} finally { deliveryLock.readLock().unlock(); }
+			}
 			ordinary.submissionReturned.whenComplete((returned, failure) -> retainUnstartedOrdinary(ordinaryId, ordinary));
 		}
 		AtomicBoolean deliveryClaimed = new AtomicBoolean();
@@ -398,7 +397,7 @@ public class FullInventoryHandler {
 		try {
 			persistenceExecutor.execute(() -> {
 				try {
-					finalSnapshot(serverData, false, persistenceExecutor).whenComplete((ignored, failure) -> {
+					finalSnapshot(serverData, false, persistenceExecutor, true).whenComplete((ignored, failure) -> {
 						if (failure == null) completion.complete(null);
 						else completion.completeExceptionally(failure);
 					});
@@ -418,6 +417,10 @@ public class FullInventoryHandler {
 	}
 
 	private CompletionStage<Void> finalSnapshot(ServerData serverData, boolean requireRunning, Executor executor) {
+		return finalSnapshot(serverData, requireRunning, executor, false);
+	}
+
+	private CompletionStage<Void> finalSnapshot(ServerData serverData, boolean requireRunning, Executor executor, boolean terminal) {
 		CompletableFuture<Void> settled = new CompletableFuture<>();
 		CompletableFuture<Void> previous;
 		synchronized (overflowPublicationOrder) {
@@ -426,7 +429,7 @@ public class FullInventoryHandler {
 		}
 		Runnable publish = () -> {
 			try {
-				publishSnapshot(serverData, requireRunning, executor).whenComplete((ignored, failure) -> {
+				publishSnapshot(serverData, requireRunning, executor, terminal).whenComplete((ignored, failure) -> {
 					if (failure == null) settled.complete(null);
 					else settled.completeExceptionally(failure);
 				});
@@ -444,7 +447,7 @@ public class FullInventoryHandler {
 		return settled.copy();
 	}
 
-	private CompletionStage<Void> publishSnapshot(ServerData serverData, boolean requireRunning, Executor executor) {
+	private CompletionStage<Void> publishSnapshot(ServerData serverData, boolean requireRunning, Executor executor, boolean terminal) {
 		HashMap<String, ReservedOverflow> reservations;
 		CompletionStage<Void> publication = null;
 		CompletableFuture<Void> submissions;
@@ -453,7 +456,7 @@ public class FullInventoryHandler {
 			if (requireRunning && shuttingDown.get()) return CompletableFuture.failedFuture(
 					new IllegalStateException("Final inventory publication owns pending overflow"));
 			reservations = new HashMap<>(replayOverflowReservations);
-			if (!shuttingDown.get()) reservations.values().removeIf(input -> input.submissionReturned != null);
+			if (!terminal) reservations.values().removeIf(input -> input.submissionReturned != null);
 			submissions = CompletableFuture.allOf(reservations.values().stream()
 					.filter(input -> input.submissionReturned != null)
 					.map(input -> input.submissionReturned).toArray(CompletableFuture<?>[]::new));
@@ -477,7 +480,7 @@ public class FullInventoryHandler {
 		} finally { deliveryLock.writeLock().unlock(); }
 		// Resume the already claimed publication slot, never append behind ourselves.
 		if (publication == null) return submissions.thenComposeAsync(
-				ignored -> publishSnapshot(serverData, requireRunning, executor), executor);
+				ignored -> publishSnapshot(serverData, requireRunning, executor, terminal), executor);
 		// Publication may belong to a different worker. Never join while holding
 		// delivery/YAML admission. Settle promotion and fallback ownership together.
 		return publication.whenComplete((ignored, failure) -> {

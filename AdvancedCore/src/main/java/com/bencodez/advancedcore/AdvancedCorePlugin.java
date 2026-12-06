@@ -2296,6 +2296,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	 */
 	public void setMysql(MySQL mysql) {
         var admission = getSharedUserStorageAdmission();
+        synchronized (admission) { if (mysql == null && this.mysql == null) return; }
         admission.nativeMutation(storageAdmissionAuthority, () -> this.mysql, () -> {
             if (this.mysql != null) {
                 this.mysql.close();

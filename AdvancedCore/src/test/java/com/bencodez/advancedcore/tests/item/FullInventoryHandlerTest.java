@@ -1655,6 +1655,81 @@ public class FullInventoryHandlerTest {
         }
     }
 
+    @Test void ordinarySubmissionDoesNotWaitForNativeSnapshotDiskWrite() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class);
+        when(player.getUniqueId()).thenReturn(UUID.randomUUID());
+        CountDownLatch disk = new CountDownLatch(1), release = new CountDownLatch(1);
+        doAnswer(call -> { disk.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null; })
+                .when(f.serverData).saveDataChecked();
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var saving = workers.submit(f.handler::save); assertTrue(disk.await(3, TimeUnit.SECONDS));
+            var submission = workers.submit(() -> f.handler.giveItem(player, mock(ItemStack.class)));
+            submission.get(1, TimeUnit.SECONDS);
+            verify(f.bukkitScheduler).runTask(eq(f.plugin), any(Runnable.class), eq(player));
+            release.countDown(); saving.get(3, TimeUnit.SECONDS);
+        } finally { release.countDown(); workers.shutdownNow(); assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS)); }
+    }
+
+    @Test void queuedRoutineSaveCannotClaimTerminalOrdinaryInputForAnotherOwner() throws Exception {
+        Fixture f = createFixture(), terminal = createFixture();
+        var a = deferredPublications(f); var b = deferredPublications(terminal);
+        Player player = mock(Player.class); UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        ItemStack item = mock(ItemStack.class); f.handler.giveItem(player, item);
+        assertFalse(f.handler.saveDurably()); var first = a.poll(3, TimeUnit.SECONDS); assertNotNull(first);
+        assertFalse(f.handler.saveDurably());
+        when(f.plugin.getServerDataFile()).thenReturn(terminal.serverData);
+        var shutdown = f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture();
+        first.getValue().complete(null); var second = a.poll(3, TimeUnit.SECONDS); assertNotNull(second);
+        try { assertEquals(null, second.getKey().get("FullInventory." + uuid)); }
+        finally { second.getValue().complete(null); }
+        var last = b.poll(3, TimeUnit.SECONDS); assertNotNull(last);
+        assertEquals(item, last.getKey().getItemStack("FullInventory." + uuid + ".Items.0"));
+        last.getValue().complete(null); shutdown.get(3, TimeUnit.SECONDS);
+    }
+
+    @Test void allNullOrdinaryPayloadDoesNotRequirePersistenceOwner() throws Exception {
+        for (boolean retire : new boolean[] {false, true}) {
+            Fixture f = createFixture(); Player player = mock(Player.class);
+            when(player.getUniqueId()).thenReturn(UUID.randomUUID()); when(f.plugin.getServerDataFile()).thenReturn(null);
+            try (var scheduler = mockStatic(com.bencodez.advancedcore.api.rewards.RewardEligibility.class)) {
+                scheduler.when(() -> com.bencodez.advancedcore.api.rewards.RewardEligibility.runPlayerTask(
+                        eq(f.plugin), eq(player), any(Runnable.class), any(Runnable.class), any()))
+                        .thenAnswer(call -> { if (retire) ((Runnable) call.getArgument(3)).run(); return null; });
+                f.handler.giveItem(player, (ItemStack) null);
+                f.handler.prepareShutdownAsync(Runnable::run).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                assertTrue(f.handler.getItems().isEmpty());
+            }
+        }
+    }
+
+    @Test void enteredDeliveryReceiptCannotScheduleFreshOrdinaryInputAfterSeal() throws Exception {
+        Fixture f = createFixture(); Player player = mock(Player.class);
+        UUID uuid = UUID.randomUUID(); when(player.getUniqueId()).thenReturn(uuid);
+        when(player.isOnline()).thenReturn(true);
+        PlayerInventory inventory = mock(PlayerInventory.class); when(player.getInventory()).thenReturn(inventory);
+        var callbacks = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+        doAnswer(call -> { callbacks.add(call.getArgument(1)); return null; })
+                .when(f.bukkitScheduler).runTask(eq(f.plugin), any(Runnable.class), eq(player));
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        when(inventory.addItem(any(ItemStack[].class))).thenAnswer(call -> {
+            entered.countDown(); assertTrue(release.await(3, TimeUnit.SECONDS)); return new HashMap<>(); });
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var receipt = f.handler.giveItemAsync(player, mock(ItemStack.class));
+            var reentry = receipt.thenRun(() -> assertThrows(IllegalStateException.class,
+                    () -> f.handler.giveItem(player, mock(ItemStack.class))));
+            var delivery = workers.submit(() -> {
+                try (var bukkit = mockStatic(Bukkit.class)) { bukkit.when(() -> Bukkit.getPlayer(uuid)).thenReturn(player);
+                    callbacks.remove().run(); }
+            });
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            var shutdown = f.handler.prepareShutdownAsync(workers).toCompletableFuture();
+            release.countDown(); delivery.get(3, TimeUnit.SECONDS); reentry.toCompletableFuture().get(3, TimeUnit.SECONDS);
+            shutdown.get(3, TimeUnit.SECONDS); assertTrue(callbacks.isEmpty());
+        } finally { release.countDown(); workers.shutdownNow(); assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS)); }
+    }
+
 	private Fixture createFixture() {
 		return createFixture(TimeUnit.SECONDS.toMillis(30));
 	}
