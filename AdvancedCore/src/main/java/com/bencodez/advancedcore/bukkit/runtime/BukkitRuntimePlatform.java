@@ -575,8 +575,11 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
 
     /** A provider close can itself block in JDBC even when no manager worker remains. */
     private CompletionStage<Void> closeUserStorageOwnerAsync(UserStorageAdmission admission) {
-        if (!producerShutdown().cleanupPermitted()) return CompletableFuture.failedStage(
-                new IllegalStateException("Storage producer shutdown is incomplete; retaining native owner"));
+        if (!producerShutdown().cleanupPermitted()
+                || !plugin.getSharedUserStorageAdmission().nativeStateConfirmed()
+                || admission.manager() != null && admission.manager().hasSharedRuntimeLifecycle())
+            return CompletableFuture.failedStage(new IllegalStateException(
+                    "Storage retirement remains unconfirmed; retaining native owner"));
         CompletableFuture<Void> completion = new CompletableFuture<>();
         while (true) {
             CompletableFuture<Void> active = asynchronousOwnerClose.get();

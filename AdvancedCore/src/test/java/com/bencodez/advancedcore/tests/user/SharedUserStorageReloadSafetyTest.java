@@ -68,6 +68,9 @@ class SharedUserStorageReloadSafetyTest {
     private static SharedUserDataRuntime runtimeMockWithRealAdmission() {
         var runtime = mock(SharedUserDataRuntime.class);
         when(runtime.storageAdmission()).thenReturn(new SharedUserDataRuntime.StorageAdmission(new Object()));
+        // Mockito bypasses constructors; retain the runtime's metadata invariant.
+        try { setPrivateField(runtime, "retiring", new java.util.concurrent.atomic.AtomicBoolean()); }
+        catch (Exception failure) { throw new AssertionError("Unable to initialize runtime fixture", failure); }
         return runtime;
     }
 
@@ -218,6 +221,235 @@ class SharedUserStorageReloadSafetyTest {
         var runtime = new SharedUserDataRuntime(backend, cache);
         manager.bindSharedRuntime(runtime);
         return new OperationFixture(fixture, manager, runtime, fixture.plugin.getNativeUserStorageOwner());
+    }
+
+    @Test void legacyRouteViewsCanStillShareABackendWithoutClaimingRuntimeOwnership() {
+        var plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
+        MySQL mysql = mock(MySQL.class);
+        when(plugin.getNativeUserStorageOwner()).thenReturn(new AdvancedCorePlugin.UserStorageOwner(UserStorage.MYSQL, mysql, null));
+        var first = new UserDataManager(plugin); var second = new UserDataManager(plugin);
+        var backend = new BukkitSqlUserBackend(plugin, UserStorage.MYSQL, mysql, null);
+        try {
+            first.bindSharedSqlBackend(backend, (uuid, action) -> action.run());
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+                    () -> second.bindSharedSqlBackend(backend, (uuid, action) -> action.run()));
+            assertTrue(first.hasSharedSqlBackend()); assertTrue(second.hasSharedSqlBackend());
+        } finally { first.getTimer().shutdownNow(); second.getTimer().shutdownNow(); }
+    }
+
+    @Test void retainedTicketTransactionKeepsItsRegisteredSchemaAfterQuietManagerClear() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class);
+             var reconciler = org.mockito.Mockito.mockStatic(
+                     com.bencodez.advancedcore.core.user.storage.sql.MysqlUserBackend.class);
+             var facade = org.mockito.Mockito.mockConstruction(
+                     com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle.class)) {
+            var fixture = operationFixture();
+            fixture.manager.getKeys().add(new com.bencodez.advancedcore.api.user.usercache.keys.UserDataKeyString("custom"));
+            org.mockito.Mockito.doCallRealMethod().when(fixture.reload.plugin).getLoadedUserManager();
+            org.mockito.Mockito.doCallRealMethod().when(fixture.reload.plugin).getUserManager();
+            var pooled = mock(com.bencodez.simpleapi.sql.mysql.MySQL.class);
+            var connections = mock(com.bencodez.simpleapi.sql.mysql.ConnectionManager.class);
+            when(fixture.owner.mysql().getMysql()).thenReturn(pooled);
+            when(fixture.owner.mysql().getTableName()).thenReturn("captured_users");
+            when(pooled.getConnectionManager()).thenReturn(connections);
+            when(connections.getDbType()).thenReturn(com.bencodez.simpleapi.sql.mysql.DbType.MARIADB);
+            var file = java.nio.file.Files.createTempFile("captured-user-transaction", ".db");
+            String url = "jdbc:sqlite:" + file;
+            UUID uuid = UUID.randomUUID();
+            try (var connection = java.sql.DriverManager.getConnection(url); var statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE captured_users (uuid TEXT PRIMARY KEY, custom TEXT)");
+                statement.execute("INSERT INTO captured_users VALUES ('" + uuid + "', 'before')");
+            }
+            when(connections.getConnection()).thenAnswer(call -> {
+                var delegate = java.sql.DriverManager.getConnection(url);
+                // Execute real JDBC commit/rollback and row writes. SQLite does not
+                // implement MySQL's row-lock suffix; this fixture removes only it.
+                return java.lang.reflect.Proxy.newProxyInstance(java.sql.Connection.class.getClassLoader(),
+                        new Class<?>[] { java.sql.Connection.class }, (proxy, method, args) -> {
+                    if (method.getName().equals("prepareStatement") && args != null && args[0] instanceof String sql) {
+                        args = args.clone(); args[0] = sql.replace(" FOR UPDATE", "");
+                    }
+                    try { return method.invoke(delegate, args); }
+                    catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                });
+            });
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                fixture.reload.plugin.onDisable();
+                fixture.reload.plugin.setUserManager(null);
+                assertEquals("updated", ticket.withOwner(owner -> fixture.manager.withAtomicUserTransaction(
+                        uuid, UserStorage.MYSQL, java.util.Map.of(), transaction -> {
+                    transaction.writeValues(java.util.Map.of("custom", new com.bencodez.simpleapi.sql.data.DataValueString("after")));
+                    return "updated";
+                })));
+                try (var connection = java.sql.DriverManager.getConnection(url);
+                     var statement = connection.createStatement();
+                     var rows = statement.executeQuery("SELECT custom FROM captured_users")) {
+                    assertTrue(rows.next()); assertEquals("after", rows.getString(1));
+                }
+            } finally {
+                ticket.complete(); fixture.manager.getTimer().shutdownNow();
+                var current = fixture.reload.plugin.getLoadedUserManager();
+                if (current != null && current.getDataManager() != fixture.manager) current.getDataManager().getTimer().shutdownNow();
+                java.nio.file.Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    @Test void openShutdownManagerReadsCannotLatchAnEarlierNullManager() throws Exception {
+        var fixture = reloadFixture();
+        org.mockito.Mockito.doCallRealMethod().when(fixture.plugin).getLoadedUserManager();
+        setPrivateField(fixture.plugin, "userManager", null);
+        assertNull(fixture.plugin.getUserStorageShutdownManager());
+        UserManager later = mock(UserManager.class);
+        setPrivateField(fixture.plugin, "userManager", later);
+        org.junit.jupiter.api.Assertions.assertSame(later, fixture.plugin.getUserStorageShutdownManager());
+        try (var facade = org.mockito.Mockito.mockConstruction(
+                com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle.class)) {
+            fixture.plugin.onDisable();
+            fixture.plugin.setUserManager(null);
+            org.junit.jupiter.api.Assertions.assertSame(later, fixture.plugin.getUserStorageShutdownManager());
+        }
+    }
+
+    @Test void sameManagerSetterRemainsANoOpWhileItsTicketIsLive() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+                        () -> fixture.reload.plugin.setUserManager(fixture.reload.plugin.getLoadedUserManager()));
+                assertEquals(fixture.owner, ticket.withOwner(owner -> owner));
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test void anotherManagerBoundToTheSameRuntimeCannotBorrowRegisteredManagerAdmission() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var foreign = new UserDataManager(fixture.reload.plugin);
+            com.bencodez.advancedcore.api.user.usercache.SharedUserStorageOperation borrowed = null;
+            try {
+                foreign.bindSharedRuntime(fixture.runtime);
+                borrowed = foreign.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertNull(borrowed);
+                var valid = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                org.junit.jupiter.api.Assertions.assertNotNull(valid); valid.complete();
+            } finally {
+                if (borrowed != null) borrowed.complete();
+                foreign.getTimer().shutdownNow(); fixture.manager.getTimer().shutdownNow();
+            }
+        }
+    }
+
+    @Test void cancelledQueuedCloseLeavesPreStorageReadsAvailable() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture(); var queued = new AtomicReference<Runnable>();
+            try {
+                fixture.runtime.closeAsync(queued::set);
+                assertTrue(fixture.runtime.isRetiring(), "queued close preserves its established late-write fence");
+                assertTrue(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted());
+                assertFalse(fixture.runtime.isRetiring(), "shutdown revoked this unentered close before preparation");
+                assertEquals("preparation", fixture.runtime.withStorageReadAdmission(() -> "preparation"));
+                queued.get().run();
+                assertFalse(fixture.runtime.isClosed());
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test void rejectedCloseRetiresBeforeAnExistingBlockingResultObserverRuns() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var scope = fixture.runtime.storageAdmission().reserveClose(fixture.runtime);
+            var rejection = new java.util.concurrent.RejectedExecutionException("synthetic close rejection");
+            var close = scope.closeRuntime(task -> { throw rejection; }, () -> {});
+            var observerEntered = new CountDownLatch(1); var releaseObserver = new CountDownLatch(1);
+            var observedFailure = new AtomicReference<Throwable>();
+            var observed = close.handle((ignored, failure) -> {
+                while (failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null)
+                    failure = failure.getCause();
+                observedFailure.set(failure);
+                observerEntered.countDown();
+                try { assertTrue(releaseObserver.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new RuntimeException(interrupted); }
+                return null;
+            });
+            var releasing = java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.Future<?> completion = null;
+            try {
+                completion = releasing.submit(ticket::complete);
+                assertTrue(observerEntered.await(5, TimeUnit.SECONDS));
+                var next = org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+                        () -> fixture.runtime.storageAdmission().reserve(fixture.runtime),
+                        "a result observer cannot keep the rejected close reservation installed");
+                next.abort();
+                assertFalse(fixture.runtime.isClosed());
+                verify(fixture.owner.mysql(), never()).close();
+                releaseObserver.countDown();
+                completion.get(5, TimeUnit.SECONDS); observed.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                org.junit.jupiter.api.Assertions.assertSame(rejection, observedFailure.get());
+            } finally {
+                releaseObserver.countDown(); ticket.complete();
+                if (completion != null) completion.get(5, TimeUnit.SECONDS);
+                releasing.shutdownNow(); fixture.manager.getTimer().shutdownNow();
+            }
+        }
+    }
+
+    @Test void inlineCloseDispatcherFailureCannotBecomeSuccessfulRetirement() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var scope = fixture.runtime.storageAdmission().reserveClose(fixture.runtime);
+            RuntimeException failure = new IllegalStateException("synthetic close dispatcher failure");
+            try {
+                var close = scope.closeRuntime(task -> { task.run(); throw failure; }, () -> {});
+                assertFalse(close.toCompletableFuture().isDone());
+                ticket.complete();
+                var thrown = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> close.toCompletableFuture().get(5, TimeUnit.SECONDS));
+                org.junit.jupiter.api.Assertions.assertSame(failure, thrown.getCause());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test void closeObserverCanReserveNextRuntimeAfterInlineDispatcherExits() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var scope = fixture.runtime.storageAdmission().reserveClose(fixture.runtime);
+            var close = scope.closeRuntime(Runnable::run, () -> {});
+            var next = new AtomicReference<SharedUserDataRuntime>();
+            var observed = close.thenRun(() -> {
+                SqlUserBackend backend = mock(SqlUserBackend.class);
+                when(backend.isOpen()).thenReturn(true);
+                UserCacheOwner cache = mock(UserCacheOwner.class);
+                when(cache.storageAdmission()).thenReturn(fixture.runtime.storageAdmission());
+                next.set(new SharedUserDataRuntime(backend, cache));
+            });
+            try {
+                ticket.complete();
+                observed.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                org.junit.jupiter.api.Assertions.assertNotNull(next.get());
+            } finally {
+                ticket.complete();
+                if (next.get() != null) next.get().closeAsync(Runnable::run).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                fixture.manager.getTimer().shutdownNow();
+            }
+        }
+    }
+
+    @Test void failedPredecessorCloseRetryMarksNativeRetirementUnconfirmed() throws Exception {
+        SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(predecessor.isOpen()).thenReturn(true); when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class); when(cache.cachedUsers()).thenReturn(java.util.Set.of());
+        var runtime = new SharedUserDataRuntime(predecessor, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("synthetic predecessor close failure")).when(predecessor).close();
+        runtime.replaceBackend(replacement, () -> {});
+        org.junit.jupiter.api.Assertions.assertSame(predecessor, getPrivateField(runtime, "pendingBackendClose"));
+        assertRequestFailed(runtime.closeAsync(Runnable::run));
+        assertFalse(runtime.storageAdmission().nativeStateConfirmed());
     }
 
     @Test
@@ -646,6 +878,27 @@ class SharedUserStorageReloadSafetyTest {
     }
 
     @Test
+    void opaqueNativeRetirementCallbackDeclinesOptionalProofButKeepsOrdinaryBridgeUsable() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture(); var replacement = new UserDataManager(fixture.reload.plugin);
+            try {
+                when(fixture.reload.plugin.getLoadedUserManager().getDataManager()).thenReturn(replacement);
+                var runtime = new SharedUserDataRuntime(
+                        new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, fixture.owner.mysql(), null),
+                        new com.bencodez.advancedcore.bukkit.user.runtime.BukkitUserCacheOwner(replacement));
+                replacement.bindSharedRuntime(runtime);
+                fixture.manager.closeSharedRuntimeAsyncCompletion(() -> {}).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertNull(replacement.tryBeginSharedUserStorageOperation(fixture.owner),
+                        "an opaque native-retirement callback cannot prove the provider stayed open");
+                assertEquals("ordinary", runtime.withStorageReadAdmission(() -> "ordinary"));
+                org.junit.jupiter.api.Assertions.assertSame(fixture.owner.mysql(),
+                        replacement.withSharedNativeUserStorage(owner -> owner.mysql()));
+                verify(fixture.owner.mysql(), never()).close();
+            } finally { fixture.manager.getTimer().shutdownNow(); replacement.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
     void oldNonOwningRuntimeClosePreservesNewGenerationEligibility() throws Exception {
         try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
             var fixture = operationFixture(); var replacement = new UserDataManager(fixture.reload.plugin);
@@ -878,11 +1131,16 @@ class SharedUserStorageReloadSafetyTest {
                 @SuppressWarnings("unchecked")
                 CompletionStage<Void> checkpoint = mock(CompletionStage.class);
                 when(checkpoint.toCompletableFuture()).thenAnswer(call -> {
-                    observed.countDown(); return request.toCompletableFuture();
+                    return new CompletableFuture<Void>() {
+                        @Override public Void join() {
+                            observed.countDown();
+                            request.toCompletableFuture().join(); return null;
+                        }
+                    };
                 });
                 setPrivateField(fixture.runtime, "closeRequest", checkpoint);
                 direct = CompletableFuture.runAsync(fixture.runtime::close);
-                assertTrue(observed.await(5, TimeUnit.SECONDS), "direct caller must observe the accepted retirement before writer release");
+                assertTrue(observed.await(5, TimeUnit.SECONDS), "direct caller must actually join accepted retirement before writer release");
                 assertFalse(direct.isDone());
                 queued.get().run();
                 async.toCompletableFuture().get(5, TimeUnit.SECONDS);

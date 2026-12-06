@@ -287,7 +287,7 @@ public class UserDataManager {
             AdvancedCorePlugin.UserStorageOwner expectedOwner) {
         SharedUserDataRuntime runtime = sharedRuntime;
         if (runtime == null) return null;
-        var lease = runtime.tryBeginOperation(expectedOwner);
+        var lease = runtime.tryBeginOperation(expectedOwner, this);
         return lease == null ? null : new SharedUserStorageOperation(lease);
     }
 

@@ -84,9 +84,10 @@ public final class SharedUserDataRuntime implements AutoCloseable {
             knownBinding = null;
         }
 
-        private synchronized OperationLease claim(SharedUserDataRuntime runtime, UserStorageOwner expectedOwner) {
+        private synchronized OperationLease claim(SharedUserDataRuntime runtime, UserStorageOwner expectedOwner, UserDataManager requester) {
             Binding binding = knownBinding;
             if (rootsClosed || nativeUnconfirmed || transition != null || leases == 64 || binding == null
+                    || (requester != null && binding.manager != requester)
                     || binding.owner != expectedOwner || eligibleProvider != binding.owner.mysql() || !binding.current(runtime)) return null;
             leases++;
             return runtime.new OperationLease(binding.owner);
@@ -192,7 +193,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                         && !(transition.closing && lifecycleCloseAllowed()) ? transition : null;
                 settled = leases == 0 && transition == null;
             }
-            if (queued != null) queued.abort();
+            if (queued != null) queued.abortForShutdown();
             if (settled) drain.complete(null);
             return drain.minimalCompletionStage();
         }
@@ -212,6 +213,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         /** One-shot reservation. Readiness is not permission to run a stale or retired task. */
         public final class Transition implements AutoCloseable {
             private final SharedUserDataRuntime runtime;
+            private final boolean preservedRetiring;
             private final Object preservedProvider;
             private final Binding preservedBinding;
             private boolean preservedProviderClosed;
@@ -221,10 +223,12 @@ public final class SharedUserDataRuntime implements AutoCloseable {
             private int dispatching;
             private final CompletableFuture<Boolean> retirement = new CompletableFuture<>();
             private final CompletableFuture<Void> closeResult = new CompletableFuture<>();
+            private volatile Throwable closeActorFailure;
             private final java.util.concurrent.atomic.AtomicReference<Throwable> closeDispatchFailure =
                     new java.util.concurrent.atomic.AtomicReference<>();
             private Transition(SharedUserDataRuntime runtime, boolean immediate) {
                 this.runtime = runtime;
+                preservedRetiring = runtime != null && runtime.retiring.get();
                 preservedProvider = eligibleProvider;
                 preservedBinding = knownBinding;
                 if (immediate) ready.complete(null);
@@ -243,6 +247,15 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                 synchronized (StorageAdmission.this) {
                     return !retired && !actorExited && !cancelled && runtime == expected && thread == Thread.currentThread();
                 }
+            }
+            private void abortForShutdown() {
+                synchronized (StorageAdmission.this) {
+                    if (retired || actorExited || thread != null) return;
+                    cancelled = true;
+                    if (closing && runtime != null && !runtime.closed && !runtime.incompleteShutdown
+                            && !runtime.publicationUnconfirmed) runtime.retiring.set(preservedRetiring);
+                }
+                settleRetirement();
             }
             public void abort() { retire(false); }
             @Override public void close() { retire(true); }
@@ -266,7 +279,6 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                     settled = rootsClosed && leases == 0 && transition == null;
                 }
                 if (!ready.isDone()) ready.completeExceptionally(new IllegalStateException("Storage reservation retired"));
-                if (aborted) closeResult.completeExceptionally(new IllegalStateException("Storage reservation retired"));
                 retirement.complete(aborted);
                 if (settled) drain.complete(null);
             }
@@ -274,10 +286,15 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                 synchronized (StorageAdmission.this) {
                     if (retired || cancelled || (rootsClosed && !(closing && lifecycleCloseAllowed())))
                         throw new IllegalStateException("Storage dispatch admission is closed");
+                    // Preserve queued-close write fencing, ordered with shutdown revocation.
+                    if (closing && runtime != null) runtime.retiring.set(true);
                     dispatching++;
                 }
                 try { dispatcher.accept(actor); }
-                finally {
+                catch (RuntimeException | Error failure) {
+                    if (closing) closeDispatchFailure.compareAndSet(null, failure);
+                    throw failure;
+                } finally {
                     synchronized (StorageAdmission.this) { dispatching--; }
                     settleRetirement();
                 }
@@ -306,8 +323,19 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                         new IllegalStateException("Runtime retirement requires a captured runtime"));
                 try { claimDispatch(true); }
                 catch (RuntimeException failure) { return CompletableFuture.failedStage(failure); }
+                retirement.whenComplete((aborted, retirementFailure) -> {
+                    Throwable failure = closeDispatchFailure.get();
+                    Throwable actorFailure = closeActorFailure;
+                    if (failure == null) failure = actorFailure;
+                    else if (actorFailure != null && actorFailure != failure) failure.addSuppressed(actorFailure);
+                    if (failure == null && (retirementFailure != null || Boolean.TRUE.equals(aborted)))
+                        failure = retirementFailure == null
+                                ? new IllegalStateException("Storage reservation retired") : retirementFailure;
+                    if (failure == null) closeResult.complete(null);
+                    else closeResult.completeExceptionally(failure);
+                });
                 readiness().whenComplete((ignored, notReady) -> {
-                    if (notReady != null) { closeResult.completeExceptionally(notReady); return; }
+                    if (notReady != null) { closeActorFailure = notReady; return; }
                     try {
                         dispatchStorage(executor::execute, () -> {
                             Throwable failure = null;
@@ -328,19 +356,16 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                                 failure = thrown;
                                 if (nativeStarted || runtime.backendCloseStarted && !runtime.closed)
                                     synchronized (StorageAdmission.this) { nativeUnconfirmed = true; }
-                            } finally { if (entered) close(); }
-                            Throwable dispatchFailure = closeDispatchFailure.get();
-                            if (failure != null && dispatchFailure != null && failure != dispatchFailure)
-                                failure.addSuppressed(dispatchFailure);
-                            if (failure == null) failure = dispatchFailure;
-                            if (failure == null) closeResult.complete(null);
-                            else closeResult.completeExceptionally(failure);
+                            } finally {
+                                closeActorFailure = failure;
+                                if (entered) close();
+                            }
                         });
                     } catch (RuntimeException | Error failure) {
                         closeDispatchFailure.compareAndSet(null, failure);
                         boolean queued;
                         synchronized (StorageAdmission.this) { queued = thread == null; }
-                        if (queued) { closeResult.completeExceptionally(failure); abort(); }
+                        if (queued) abort();
                     }
                 });
                 return closeResult.minimalCompletionStage();
@@ -406,12 +431,17 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         }
     }
 
-    /** Metadata-only acquisition; a contended writer is never waited on here. */
+    /** Runtime-scoped acquisition; manager entry points additionally prove their requester. */
     public OperationLease tryBeginOperation(UserStorageOwner expectedOwner) {
+        return tryBeginOperation(expectedOwner, null);
+    }
+
+    /** Manager-scoped admission also proves the requesting manager's registration. */
+    public OperationLease tryBeginOperation(UserStorageOwner expectedOwner, UserDataManager requester) {
         if (!lifecycle.readLock().tryLock()) return null;
         try {
             if (closed || retiring.get()) return null;
-            return admission.claim(this, expectedOwner);
+            return admission.claim(this, expectedOwner, requester);
         } finally { lifecycle.readLock().unlock(); }
     }
 
@@ -779,7 +809,11 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     private void retryPendingBackendClose() {
         SqlUserBackend pending = pendingBackendClose;
         if (pending == null) return;
-        pending.close();
+        try { pending.close(); }
+        catch (RuntimeException | Error failure) {
+            synchronized (admission) { admission.nativeUnconfirmed = true; }
+            throw failure;
+        }
         pendingBackendClose = null;
     }
 
@@ -808,8 +842,10 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 
     /** Fence fresh admissions without closing owners or revoking admitted reentrant work. */
     public void retainForIncompleteShutdown() {
-        incompleteShutdown = true;
-        retiring.set(true);
+        synchronized (admission) {
+            incompleteShutdown = true;
+            retiring.set(true);
+        }
     }
 
 	/** Admit a native bulk operation for the life of its provider access. */
@@ -855,7 +891,6 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         }
         scope.readiness().whenComplete((ready, rejected) -> {
             if (rejected != null) { result.completeExceptionally(rejected); return; }
-            retiring.set(true);
             scope.closeRuntime(executor).whenComplete((ignored, failure) -> {
                 if (failure == null) result.complete(null);
                 else result.completeExceptionally(failure);

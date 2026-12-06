@@ -219,8 +219,9 @@ class PreStorageHookAdmissionTest {
                 .findFirst().orElseThrow().action().run();
         hook.complete(null);
         assertDoesNotThrow(() -> platform.beforeExecutorShutdownCompletion().toCompletableFuture().join());
-        // The admitted identity is a non-creating snapshot, even with loading disabled.
-        verify(plugin).getLoadedUserManager();
+        // Construction observes the open generation without latching it. Terminal
+        // admission takes a fresh non-creating snapshot, even with loading disabled.
+        verify(plugin, org.mockito.Mockito.times(2)).getLoadedUserManager();
         verify(plugin, never()).getUserManager();
         verify(plugin, never()).getNativeUserStorageOwner();
         verify(plugin, never()).getMysql();

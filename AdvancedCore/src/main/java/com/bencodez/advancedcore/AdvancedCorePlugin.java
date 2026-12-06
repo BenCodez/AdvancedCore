@@ -454,6 +454,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
     private boolean userStorageShutdownManagerCaptured;
     public final UserManager getUserStorageShutdownManager() {
         synchronized (lifecycleLock) {
+            if (!advancedCoreShutdownStarted) return getLoadedUserManager();
             if (!userStorageShutdownManagerCaptured) {
                 userStorageShutdownManager = getLoadedUserManager();
                 userStorageShutdownManagerCaptured = true;
@@ -465,6 +466,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
     /** Preserve quiet legacy assignment after cleanup has captured its storage owner. */
     public void setUserManager(UserManager manager) {
         synchronized (lifecycleLock) {
+            if (userManager == manager) return;
             if (advancedCoreShutdownStarted) { userManager = manager; return; }
         }
         var admission = getSharedUserStorageAdmission();
@@ -1549,6 +1551,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		synchronized (lifecycleLock) {
 			if (advancedCoreShutdownStarted || serverDataStartupRejected) return;
             userStorageShutdownManager = getUserStorageShutdownManager();
+            userStorageShutdownManagerCaptured = true;
 			advancedCoreShutdownStarted = true;
             getSharedUserStorageAdmission().closeRoots(storageAdmissionAuthority);
 		}
@@ -1584,7 +1587,10 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
         if (captured != null) return captured;
         com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission admission;
         synchronized (lifecycleLock) {
-            if (!advancedCoreShutdownStarted) userStorageShutdownManager = getUserStorageShutdownManager();
+            if (!advancedCoreShutdownStarted) {
+                userStorageShutdownManager = getUserStorageShutdownManager();
+                userStorageShutdownManagerCaptured = true;
+            }
             advancedCoreShutdownStarted = true;
             admission = getSharedUserStorageAdmission();
             admission.closeRoots(storageAdmissionAuthority);
