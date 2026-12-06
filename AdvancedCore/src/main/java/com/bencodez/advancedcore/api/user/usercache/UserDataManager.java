@@ -260,6 +260,34 @@ public class UserDataManager {
 		return route == null ? null : route.nativeOwner();
 	}
 
+    /** The stable plugin coordinator, not the replaceable manager's own counter. */
+    public final SharedUserDataRuntime.StorageAdmission storageAdmission() {
+        return plugin == null ? null : plugin.getSharedUserStorageAdmission();
+    }
+
+    /** Final SDK metadata only: no callbacks, allocation or storage access. */
+    public final boolean matchesSharedOperationBinding(SharedUserDataRuntime runtime, SqlUserBackend backend,
+            AdvancedCorePlugin.UserStorageOwner owner) {
+        SharedSqlRoute route = sharedSqlRoute;
+        return sharedRuntime == runtime && !sharedRuntimeRetiring && !sharedRuntimeIncompleteShutdown
+                && route != null && route.backend() == backend && runtime.backend() == backend && route.nativeOwner() == owner;
+    }
+
+    /** Install the SDK's opaque proof after an actual managed binding/cutover. */
+    public final void refreshSharedOperationBinding() {
+        SharedUserDataRuntime runtime = sharedRuntime;
+        if (runtime != null && plugin != null) plugin.registerSharedStorageBinding(this, runtime);
+    }
+
+    /** Nonblocking optional MYSQL admission; custom/unbound managers fail before effects. */
+    public final SharedUserStorageOperation tryBeginSharedUserStorageOperation(
+            AdvancedCorePlugin.UserStorageOwner expectedOwner) {
+        SharedUserDataRuntime runtime = sharedRuntime;
+        if (runtime == null) return null;
+        var lease = runtime.tryBeginOperation(expectedOwner);
+        return lease == null ? null : new SharedUserStorageOperation(lease);
+    }
+
 	/**
 	 * Resolve the native owner only after lifecycle read admission. A replacement
 	 * takes the matching write admission before it can publish a route or close
@@ -357,6 +385,7 @@ public class UserDataManager {
 			throw new IllegalStateException("Shared user runtime is already bound");
 		}
 		sharedRuntime = runtime;
+        refreshSharedOperationBinding();
 	}
 
 	public final boolean hasSharedRuntime() {
@@ -422,6 +451,7 @@ public class UserDataManager {
 		Objects.requireNonNull(afterCommit, "afterCommit");
 		Objects.requireNonNull(nativePublished, "nativePublished");
 		SharedUserDataRuntime runtime;
+        SharedUserDataRuntime.StorageAdmission.Transition reservation;
 		CompletableFuture<Void> completion = new CompletableFuture<>();
 		synchronized (this) {
 			runtime = sharedRuntime;
@@ -434,12 +464,14 @@ public class UserDataManager {
 				completion.completeExceptionally(new IllegalStateException("Shared user storage reload is already in progress"));
 				return completion.minimalCompletionStage();
 			}
+            try { reservation = runtime.storageAdmission().reserve(runtime); }
+            catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
 			sharedRuntimeReplacement = completion;
 			sharedRuntimeReplacing = true;
 		}
 		var writer = new java.util.concurrent.FutureTask<Void>(() -> {
-			if (legacyPublication != null) runtime.replaceBackend(replacement, legacyPublication);
-			else runtime.replaceBackend(replacement, publishNative, afterCommit, nativePublished);
+			if (legacyPublication != null) reservation.replace(replacement, legacyPublication);
+			else reservation.replace(replacement, publishNative, afterCommit, nativePublished);
 			return null;
 		}) {
 			private final AtomicInteger execution = new AtomicInteger();
@@ -478,16 +510,36 @@ public class UserDataManager {
 						sharedRuntimeReplacing = false;
 					}
 				}
+                reservation.abort();
 				if (failure == null) completion.complete(null);
 				else completion.completeExceptionally(failure);
 			}
 		};
-		try { dispatch.accept(writer); }
-		catch (RuntimeException | Error failure) {
-			writer.dispatchFailed(failure);
-		}
-		return completion.minimalCompletionStage();
+        reservation.retirement().thenAccept(aborted -> {
+            if (aborted) writer.cancel(false); // A callback that never runs must still settle its queued outcome.
+        });
+        reservation.readiness().whenComplete((ignored, drainFailure) -> {
+            if (drainFailure != null) { writer.dispatchFailed(drainFailure); return; }
+            try { reservation.dispatchReplacement(dispatch, writer); }
+            catch (RuntimeException | Error failure) { writer.dispatchFailed(failure); }
+        });
+        return observeStorageResult(completion, runtime.storageAdmission());
 	}
+
+    /** Private actor settlement remains independent from arbitrary caller outcome observers. */
+    private CompletionStage<Void> observeStorageResult(CompletionStage<Void> actual,
+            SharedUserDataRuntime.StorageAdmission admission) {
+        var observed = new CompletableFuture<Void>();
+        actual.whenComplete((ignored, failure) -> {
+            Runnable publish = () -> {
+                if (failure == null) observed.complete(null);
+                else observed.completeExceptionally(failure);
+            };
+            if (admission.isStopping()) CompletableFuture.runAsync(publish);
+            else publish.run();
+        });
+        return observed.minimalCompletionStage();
+    }
 
 	/**
 	 * A native storage replacement must not race the shared runtime's final flush
@@ -528,75 +580,71 @@ public class UserDataManager {
 	 *         owns storage
 	 */
 	public final CompletionStage<Void> closeSharedRuntimeAsyncCompletion(Runnable afterRetirement) {
-		Objects.requireNonNull(afterRetirement, "afterRetirement");
-		SharedUserDataRuntime runtime;
-		CompletableFuture<Void> completion;
-		synchronized (this) {
-			if (sharedRuntimeIncompleteShutdown) return CompletableFuture.failedFuture(
-					new IllegalStateException("Shared user storage is retained until restart"));
-			if (sharedRuntimeReplacing) {
-				CompletionStage<Void> replacement = sharedRuntimeReplacement;
-				// A failed replacement leaves the old runtime and native owner alive.
-				// Shutdown must still retire that old owner; thenCompose would skip the
-				// recursive retirement entirely on the exceptional path.
-				return replacement.handle((ignored, replacementFailure) -> replacementFailure)
-						.thenCompose(replacementFailure -> continueRetirementAfterReplacement(afterRetirement,
-								replacementFailure));
-			}
-			runtime = sharedRuntime;
-			// A second shutdown caller must not interpret an in-flight retirement as
-			// "no runtime" and close the native provider underneath its final flush.
-			if (runtime == null) return sharedRuntimeRetiring ? sharedRuntimeRetirement : null;
-            // Fence queued notifications before closeAsync marks the runtime retiring.
-            // An already-running callback retains its lifecycle read admission and
-            // finishes before the runtime's final writer can close storage.
-            closeSharedUserDataNotifications();
-			sharedRuntimeRetirementOwner = runtime;
-			sharedRuntime = null;
-			sharedRuntimeRetiring = true;
-			completion = new CompletableFuture<>();
-			sharedRuntimeRetirement = completion;
-		}
-		runtime.closeAsync(timer).whenComplete((ignored, failure) -> {
-			if (failure != null) {
-				synchronized (this) {
-					if (sharedRuntime == null) sharedRuntime = runtime;
-					if (sharedRuntimeRetirementOwner == runtime) sharedRuntimeRetirementOwner = null;
-					sharedRuntimeRetiring = false;
-				}
-				reportDeferredStorageFailure(failure);
-				completion.completeExceptionally(failure);
-				return;
-			}
-			IllegalStateException retainedFailure = null;
-			synchronized (this) {
-				// This check is native callback admission. Retention may not revoke
-				// a callback admitted here; its real completion still owns settlement.
-				if (sharedRuntimeIncompleteShutdown) {
-					sharedRuntimeRetiring = false;
-					// Keep the exact retired runtime/native owner until restart.
-					retainedFailure = new IllegalStateException("Shared user storage is retained until restart");
-				}
-			}
-			if (retainedFailure != null) {
-				reportDeferredStorageFailure(retainedFailure);
-				completion.completeExceptionally(retainedFailure);
-				return;
-			}
-			Throwable cleanupFailure = null;
-			try { afterRetirement.run(); }
-			catch (RuntimeException | Error failureAfterRetirement) {
-				cleanupFailure = failureAfterRetirement;
-				reportDeferredStorageFailure(cleanupFailure);
-			} finally { synchronized (this) {
-				if (sharedRuntimeRetirementOwner == runtime) sharedRuntimeRetirementOwner = null;
-				sharedRuntimeRetiring = false;
-			} }
-			if (cleanupFailure == null) completion.complete(null);
-			else completion.completeExceptionally(cleanupFailure);
-		});
-		return completion;
-	}
+        Objects.requireNonNull(afterRetirement, "afterRetirement");
+        SharedUserDataRuntime runtime;
+        SharedUserDataRuntime.StorageAdmission.Transition reservation;
+        CompletableFuture<Void> completion;
+        synchronized (this) {
+            if (sharedRuntimeIncompleteShutdown) return CompletableFuture.failedFuture(
+                    new IllegalStateException("Shared user storage is retained until restart"));
+            if (sharedRuntimeReplacing) {
+                return observeStorageResult(sharedRuntimeReplacement.handle((ignored, failure) -> failure)
+                        .thenCompose(failure -> continueRetirementAfterReplacement(afterRetirement, failure)),
+                        sharedRuntime.storageAdmission());
+            }
+            if (sharedRuntimeRetiring) return observeStorageResult(sharedRuntimeRetirement,
+                    sharedRuntimeRetirementOwner.storageAdmission());
+            runtime = sharedRuntime;
+            if (runtime == null) return null;
+            try { reservation = runtime.storageAdmission().reserveClose(runtime); }
+            catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
+            sharedRuntimeRetirementOwner = runtime;
+            sharedRuntimeRetiring = true;
+            completion = new CompletableFuture<>();
+            sharedRuntimeRetirement = completion;
+        }
+        var nativeClaimed = new java.util.concurrent.atomic.AtomicBoolean();
+        reservation.readiness().whenComplete((ignored, notReady) -> {
+            Throwable rejected = notReady;
+            if (rejected == null) {
+                synchronized (this) {
+                    if (sharedRuntimeIncompleteShutdown || sharedRuntime != runtime) {
+                        rejected = new IllegalStateException("Shared user storage is retained or changed");
+                    } else {
+                        closeSharedUserDataNotifications();
+                        sharedRuntime = null;
+                    }
+                }
+            }
+            if (rejected != null) {
+                reservation.abort();
+                synchronized (this) {
+                    sharedRuntimeRetiring = false;
+                    if (!sharedRuntimeIncompleteShutdown) sharedRuntimeRetirementOwner = null;
+                }
+                completion.completeExceptionally(rejected);
+                return;
+            }
+            reservation.closeRuntime(timer, () -> {
+                synchronized (this) {
+                    // Same A7 atomic native admission: retention cannot revoke an entered callback.
+                    if (sharedRuntimeIncompleteShutdown)
+                        throw new IllegalStateException("Shared user storage is retained until restart");
+                    nativeClaimed.set(true);
+                }
+                afterRetirement.run();
+            }).whenComplete((closed, failure) -> {
+                synchronized (this) {
+                    if (failure != null && !runtime.isClosed() && sharedRuntime == null) sharedRuntime = runtime;
+                    if (!sharedRuntimeIncompleteShutdown || nativeClaimed.get()) sharedRuntimeRetirementOwner = null;
+                    sharedRuntimeRetiring = false;
+                }
+                if (failure == null) completion.complete(null);
+                else { reportDeferredStorageFailure(failure); completion.completeExceptionally(failure); }
+            });
+        });
+        return observeStorageResult(completion, runtime.storageAdmission());
+    }
 
 	private CompletionStage<Void> continueRetirementAfterReplacement(Runnable afterRetirement,
 			Throwable replacementFailure) {

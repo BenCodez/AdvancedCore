@@ -51,7 +51,7 @@ class PreStorageHookAdmissionTest {
     }
 
     private void completeInsideReadAdmission(String mode, boolean runWatchdog) throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
         MySQL nativeOwner = mock(MySQL.class);
@@ -138,7 +138,7 @@ class PreStorageHookAdmissionTest {
     }
 
     private void rejectContinuation(boolean failedPreparation) {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
         SqlUserBackend backend = mock(SqlUserBackend.class);
@@ -170,7 +170,7 @@ class PreStorageHookAdmissionTest {
     }
 
     @Test void completedHookDoesNotSignalPreparationUntilRetirementIsAdmitted() throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
         var admission = mock(java.util.concurrent.ScheduledExecutorService.class);
@@ -211,7 +211,7 @@ class PreStorageHookAdmissionTest {
     }
 
     @Test void delayedHookWithNoUserStorageRemainsSupported() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         var hook = new CompletableFuture<Void>();
         when(plugin.onBeforeStorageShutdown()).thenReturn(hook);
         BukkitRuntimePlatform platform = new BukkitRuntimePlatform(plugin);

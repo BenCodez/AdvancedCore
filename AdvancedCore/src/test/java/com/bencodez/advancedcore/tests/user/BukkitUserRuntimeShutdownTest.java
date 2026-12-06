@@ -20,7 +20,7 @@ import com.bencodez.advancedcore.core.runtime.AdvancedCoreRuntime;
 
 class BukkitUserRuntimeShutdownTest {
     @Test void runtimeShutdownWaitsForSharedRetirementBeforeClosingLegacyMysql() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
         MySQL mysql = mock(MySQL.class);
         UserManager users = mock(UserManager.class);

@@ -80,6 +80,12 @@ public final class AdvancedCoreRuntime {
 	public void shutdown(long startedNanos) {
 		shutdownStartedNanos = startedNanos;
 		platform.beginShutdown(this::remainingShutdownNanos);
+        var producer = platform.producerShutdown();
+        var quiescence = producer.quiescence().toCompletableFuture();
+        if (!producer.cleanupPermitted() || !quiescence.isDone() || quiescence.isCompletedExceptionally()) {
+            platform.info("Storage producers remain in custody; shutdown incomplete until restart");
+            return;
+        }
 		clean(platform.beforeExecutorShutdown());
 		CompletionStage<Void> retirement = platform.beforeExecutorShutdownCompletion();
 		CleanupState retirementState = awaitCleanup(retirement, "pre-executor shutdown");

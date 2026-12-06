@@ -1293,7 +1293,7 @@ public class FullInventoryHandlerTest {
 	}
 
 	private Fixture createFixture(long itemDeliveryTimeoutMillis) {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
 		ScheduledExecutorService sharedInventoryTimer = mock(ScheduledExecutorService.class);
 		BukkitScheduler bukkitScheduler = mock(BukkitScheduler.class);

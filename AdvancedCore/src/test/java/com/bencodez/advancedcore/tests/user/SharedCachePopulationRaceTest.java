@@ -154,7 +154,7 @@ class SharedCachePopulationRaceTest {
 
     private static final class Fixture implements AutoCloseable {
         final UUID uuid = UUID.randomUUID();
-        final AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        final AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.deepPlugin();
         final UserDataManager manager = mock(UserDataManager.class, RETURNS_DEEP_STUBS);
         final ConcurrentHashMap<UUID, UserDataCache> caches = new ConcurrentHashMap<>();
         final UserDataCache cache = new UserDataCache(manager, uuid);
@@ -164,6 +164,8 @@ class SharedCachePopulationRaceTest {
         final ExecutorService worker = Executors.newSingleThreadExecutor();
 
         Fixture() {
+            var admission = plugin.getSharedUserStorageAdmission();
+            when(manager.storageAdmission()).thenReturn(admission);
             when(manager.getPlugin()).thenReturn(plugin);
             when(manager.getUserDataCache()).thenReturn(caches);
             when(manager.isCached(any(UUID.class))).thenAnswer(call -> {

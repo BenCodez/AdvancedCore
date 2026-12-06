@@ -96,6 +96,10 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         if (executor != null) owners.put(executor, Boolean.TRUE);
     }
 
+    @Override public ProducerShutdown producerShutdown() {
+        return plugin.captureSharedUserStorageShutdown();
+    }
+
     @Override public void beginShutdown(LongSupplier remainingNanos) {
         shutdownRemainingNanos = Objects.requireNonNull(remainingNanos, "remainingNanos");
     }
@@ -115,6 +119,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     }
 
     @Override public List<Cleanup> beforeExecutorShutdown() {
+        if (!producerShutdown().cleanupPermitted()) return List.of();
         return List.of(
                 new Cleanup("full inventory handler", () -> {
                     inventoryPersistence = finalPersistence("full inventory snapshot", executor -> {
@@ -187,6 +192,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
 	}
 
     @Override public List<Cleanup> afterExecutorShutdown() {
+        if (!producerShutdown().cleanupPermitted()) return List.of();
         return List.of(
                 new Cleanup("plugin unload hook", () -> {
                     try {
@@ -481,7 +487,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
     }
 
     private void releaseNativeOwnership() {
-        if (!plugin.hasServerDataOwnership()) return;
+        if (!producerShutdown().cleanupPermitted() || !plugin.hasServerDataOwnership()) return;
         CompletableFuture<Void> settled = CompletableFuture.allOf(finalFilePersistence(), consumerPreparationCompletion,
                 userStorageRetirement.toCompletableFuture(), persistenceWorkerTermination, unloadHookCompletion,
                 shutdownHookCompletion);
@@ -559,6 +565,8 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
 
     /** A provider close can itself block in JDBC even when no manager worker remains. */
     private CompletionStage<Void> closeUserStorageOwnerAsync(UserStorageAdmission admission) {
+        if (!producerShutdown().cleanupPermitted()) return CompletableFuture.failedStage(
+                new IllegalStateException("Storage producer shutdown is incomplete; retaining native owner"));
         CompletableFuture<Void> completion = new CompletableFuture<>();
         while (true) {
             CompletableFuture<Void> active = asynchronousOwnerClose.get();

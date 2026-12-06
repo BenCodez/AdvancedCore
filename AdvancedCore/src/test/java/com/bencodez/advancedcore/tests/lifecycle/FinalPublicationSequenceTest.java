@@ -26,7 +26,7 @@ class FinalPublicationSequenceTest {
     }
 
     private void verifySequence(boolean failInventory) throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         when(plugin.isLoadServerData()).thenReturn(true);
         FullInventoryHandler inventory = mock(FullInventoryHandler.class);
         PermissionHandler permissions = mock(PermissionHandler.class);

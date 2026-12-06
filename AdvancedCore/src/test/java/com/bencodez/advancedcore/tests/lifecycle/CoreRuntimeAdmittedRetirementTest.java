@@ -770,7 +770,7 @@ class CoreRuntimeAdmittedRetirementTest {
     }
 
     private final class Fixture {
-        final AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        final AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         final UserManager users = mock(UserManager.class);
         final UserDataManager manager = new UserDataManager(plugin);
         final SqlUserBackend backend = mock(SqlUserBackend.class);

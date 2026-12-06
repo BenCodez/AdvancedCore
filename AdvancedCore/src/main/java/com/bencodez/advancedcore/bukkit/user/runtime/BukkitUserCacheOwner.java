@@ -51,6 +51,10 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
         };
     }
 
+    @Override public com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission storageAdmission() {
+        return manager.storageAdmission();
+    }
+
     @Override public synchronized void bindFlushGate(Consumer<Runnable> gate) {
         Objects.requireNonNull(gate, "gate");
         if (flushGate != null && flushGate != gate) throw new IllegalStateException("Cache owner already belongs to another runtime");

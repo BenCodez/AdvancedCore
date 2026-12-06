@@ -3,6 +3,7 @@ package com.bencodez.advancedcore.tests.user;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -149,7 +150,7 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
-    void queuedCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
+    void concurrentCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
         SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
         when(predecessor.isOpen()).thenReturn(true);
         when(replacement.isOpen()).thenReturn(true);
@@ -174,13 +175,15 @@ class SharedUserDataRuntimeTest {
             writer.start();
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             var close = runtime.closeAsync(queued::set);
+            assertNull(queued.get(), "a competing transition must reject before writer submission");
+            assertTrue(close.toCompletableFuture().isCompletedExceptionally());
             release.countDown();
             writer.join(5000);
             assertFalse(writer.isAlive());
             assertTrue(writerFailure.get() instanceof IllegalStateException);
-            queued.get().run();
-            assertTrue(close.toCompletableFuture().isCompletedExceptionally(),
-                    "queued close must recheck uncertain publication under its writer admission");
+            assertTrue(runtime.closeAsync(queued::set).toCompletableFuture().isCompletedExceptionally(),
+                    "a later close must still reject unconfirmed publication");
+            assertNull(queued.get());
             verify(predecessor, never()).close();
             verify(replacement, never()).close();
         } finally { release.countDown(); writer.join(5000); }

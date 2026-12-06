@@ -34,7 +34,7 @@ import com.bencodez.advancedcore.core.user.storage.sql.SqlUserBackend;
 class CoreRuntimeDeadlineTest {
     @org.junit.jupiter.api.io.TempDir java.io.File directory;
     private AdvancedCorePlugin rewardPlugin() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         when(plugin.getDataFolder()).thenReturn(directory);
         return plugin;
     }
@@ -52,7 +52,7 @@ class CoreRuntimeDeadlineTest {
         var timerField = RewardHandler.class.getDeclaredField("delayedTimer");
         timerField.setAccessible(true);
         timerField.set(rewards, delayedRewards);
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         when(plugin.getRewardHandler()).thenReturn(rewards);
         BukkitRuntimePlatform bukkit = new BukkitRuntimePlatform(plugin);
         doAnswer(call -> { bukkit.beginShutdown(call.getArgument(0)); return null; })
@@ -149,7 +149,7 @@ class CoreRuntimeDeadlineTest {
     }
 
     @Test void nativeProviderCloseWithoutManagerCannotBlockLifecycleCaller() throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         MySQL mysql = mock(MySQL.class);
         when(plugin.isLoadUserData()).thenReturn(true);
         when(plugin.getNativeUserStorageOwner()).thenReturn(
@@ -173,7 +173,7 @@ class CoreRuntimeDeadlineTest {
     }
 
     @Test void actualTimeAndDelayedRewardTimersAreDaemon() throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.deepPlugin();
         when(plugin.getDataFolder()).thenReturn(directory);
         RewardHandler rewards = new RewardHandler(plugin);
         TimeChecker checker = new TimeChecker(plugin);
@@ -200,7 +200,7 @@ class CoreRuntimeDeadlineTest {
 
     @Test void inventoryCompletionAfterDeadlineStillRunsTheActualRetirementFlushOnce() throws Exception {
         AtomicLong clock = new AtomicLong(TimeUnit.SECONDS.toNanos(15));
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         when(plugin.getLogger()).thenReturn(mock(java.util.logging.Logger.class));
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
@@ -261,7 +261,7 @@ class CoreRuntimeDeadlineTest {
     }
 
     private RuntimePlatform platform() {
-        RuntimePlatform platform = mock(RuntimePlatform.class);
+        RuntimePlatform platform = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.platform();
         // This optional native-admission signal defaults to null on real platforms.
         when(platform.admittedStorageRetirementCompletion()).thenReturn(null);
         when(platform.beforeExecutorShutdown()).thenReturn(List.of());

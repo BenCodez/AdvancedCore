@@ -58,6 +58,19 @@ import com.bencodez.simpleapi.sql.sqlite.Database;
 import com.bencodez.simpleapi.sql.sqlite.db.SQLite;
 
 class SharedUserStorageReloadSafetyTest {
+    private static AdvancedCorePlugin pluginMockWithLifecycle() {
+        var plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        try { setPrivateField(plugin, "lifecycleLock", new Object()); }
+        catch (Exception failure) { throw new AssertionError("Unable to initialize plugin fixture", failure); }
+        return plugin;
+    }
+
+    private static SharedUserDataRuntime runtimeMockWithRealAdmission() {
+        var runtime = mock(SharedUserDataRuntime.class);
+        when(runtime.storageAdmission()).thenReturn(new SharedUserDataRuntime.StorageAdmission(new Object()));
+        return runtime;
+    }
+
     private static void assertRequestFailed(CompletionStage<Void> stage) {
         assertThrows(java.util.concurrent.ExecutionException.class, () -> stage.toCompletableFuture().get(5, TimeUnit.SECONDS));
     }
@@ -73,9 +86,10 @@ class SharedUserStorageReloadSafetyTest {
     private record ReloadFixture(AdvancedCorePlugin plugin, List<Runnable> main, List<Runnable> async) {}
 
     private ReloadFixture reloadFixture() throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         setPrivateField(plugin, "lifecycleLock", new Object());
         UserManager users = mock(UserManager.class);
+        setPrivateField(plugin, "userManager", users);
         UserDataManager manager = mock(UserDataManager.class);
         when(manager.hasSharedRuntime()).thenReturn(true);
         when(users.getDataManager()).thenReturn(manager);
@@ -121,6 +135,754 @@ class SharedUserStorageReloadSafetyTest {
             return CompletableFuture.completedFuture(null);
         }).when(manager).replaceSharedSqlBackendAsync(any(), any(Consumer.class), any(Runnable.class), any(), any());
         return fixture;
+    }
+
+    @Test
+    void operationTicketAndActualFrameRetirementPrecedeReplacementDispatch() throws Exception {
+        ReloadFixture fixture = publicationFixture();
+        UserDataManager manager = org.mockito.Mockito.spy(new UserDataManager(fixture.plugin));
+        Thread platform = Thread.currentThread();
+        doAnswer(call -> Thread.currentThread() == platform).when(manager).isPlatformOwnedThread();
+        when(fixture.plugin.getLoadedUserManager().getDataManager()).thenReturn(manager);
+        CountDownLatch frameEntered = new CountDownLatch(1), frameExit = new CountDownLatch(1);
+        CountDownLatch writerQueued = new CountDownLatch(1);
+        AtomicReference<Throwable> frameFailure = new AtomicReference<>();
+        AtomicReference<Runnable> writer = new AtomicReference<>();
+        Thread frame = null;
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            fixture.plugin.loadUserAPI(UserStorage.MYSQL);
+            var owner = fixture.plugin.getNativeUserStorageOwner();
+            var backendA = new BukkitSqlUserBackend(fixture.plugin, UserStorage.MYSQL, fixture.plugin.getMysql(), null);
+            var cache = new com.bencodez.advancedcore.bukkit.user.runtime.BukkitUserCacheOwner(manager);
+            SharedUserDataRuntime runtime = new SharedUserDataRuntime(backendA, cache);
+            manager.bindSharedRuntime(runtime);
+            Method begin = org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+                    () -> UserDataManager.class.getMethod("tryBeginSharedUserStorageOperation",
+                            AdvancedCorePlugin.UserStorageOwner.class),
+                    "optional operation lifetime capability is unavailable");
+            Object ticket = begin.invoke(manager, owner);
+            assertTrue(ticket != null, "coherent managed MYSQL owner should admit metadata-only ticket");
+            Method completion = ticket.getClass().getMethod("completion");
+            Method complete = ticket.getClass().getMethod("complete");
+            Method withOwner = ticket.getClass().getMethod("withOwner", java.util.function.Function.class);
+            ((CompletionStage<?>) completion.invoke(ticket)).toCompletableFuture().cancel(false);
+            frame = new Thread(() -> {
+                try {
+                    withOwner.invoke(ticket, (java.util.function.Function<AdvancedCorePlugin.UserStorageOwner, Object>) captured -> {
+                        assertSame(owner, captured);
+                        assertSame(owner, manager.withSharedNativeUserStorage(actual -> actual));
+                        frameEntered.countDown();
+                        try { assertTrue(frameExit.await(5, TimeUnit.SECONDS)); }
+                        catch (InterruptedException failure) { throw new AssertionError(failure); }
+                        return null;
+                    });
+                } catch (Throwable failure) { frameFailure.set(failure); }
+            }, "captured-operation-frame");
+            frame.start();
+            assertTrue(frameEntered.await(5, TimeUnit.SECONDS));
+            var backendB = new BukkitSqlUserBackend(fixture.plugin, UserStorage.MYSQL, mock(MySQL.class), null);
+            var result = manager.replaceSharedSqlBackendAsync(backendB, () -> {}, task -> {
+                writer.set(task); writerQueued.countDown();
+            });
+            assertNull(writer.get(), "live ticket must prevent writer submission");
+            complete.invoke(ticket);
+            assertFalse(((CompletionStage<?>) completion.invoke(ticket)).toCompletableFuture().isDone(),
+                    "completion request cannot release a frame that still holds read admission");
+            assertNull(writer.get());
+            frameExit.countDown();
+            frame.join(5000);
+            assertFalse(frame.isAlive()); assertNull(frameFailure.get());
+            assertTrue(writerQueued.await(5, TimeUnit.SECONDS));
+            manager.getTimer().execute(writer.get());
+            result.toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertSame(backendB, runtime.backend());
+            assertFalse(backendA.isOpen());
+        } finally {
+            frameExit.countDown();
+            if (frame != null) frame.join(5000);
+            manager.getTimer().shutdownNow();
+        }
+    }
+
+    private record OperationFixture(ReloadFixture reload, UserDataManager manager,
+            SharedUserDataRuntime runtime, AdvancedCorePlugin.UserStorageOwner owner) {}
+
+    private OperationFixture operationFixture() throws Exception {
+        ReloadFixture fixture = publicationFixture();
+        UserDataManager manager = org.mockito.Mockito.spy(new UserDataManager(fixture.plugin));
+        doReturn(false).when(manager).isPlatformOwnedThread();
+        when(fixture.plugin.getLoadedUserManager().getDataManager()).thenReturn(manager);
+        fixture.plugin.loadUserAPI(UserStorage.MYSQL);
+        var backend = new BukkitSqlUserBackend(fixture.plugin, UserStorage.MYSQL, fixture.plugin.getMysql(), null);
+        var cache = new com.bencodez.advancedcore.bukkit.user.runtime.BukkitUserCacheOwner(manager);
+        var runtime = new SharedUserDataRuntime(backend, cache);
+        manager.bindSharedRuntime(runtime);
+        return new OperationFixture(fixture, manager, runtime, fixture.plugin.getNativeUserStorageOwner());
+    }
+
+    @Test
+    void directCloseRejectsHeldOperationBeforeRetiringProvider() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                try {
+                    assertThrows(IllegalStateException.class, fixture.runtime::close);
+                    assertFalse(fixture.runtime.isRetiring());
+                    assertTrue(fixture.runtime.backend().isOpen());
+                } finally { ticket.complete(); }
+                fixture.runtime.close();
+                assertTrue(fixture.runtime.isClosed());
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void maintenanceRejectsHeldOperationBeforeRunningCaller() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+                try {
+                    assertThrows(IllegalStateException.class,
+                            () -> fixture.runtime.runStorageMaintenance(calls::incrementAndGet));
+                    assertEquals(0, calls.get());
+                } finally { ticket.complete(); }
+                fixture.runtime.runStorageMaintenance(calls::incrementAndGet);
+                assertEquals(1, calls.get());
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void rawSetterRejectsHeldOperationAndCannotRestoreClosedProviderEligibility() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                var plugin = fixture.reload.plugin;
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                try {
+                    assertThrows(IllegalStateException.class, () -> plugin.setMysql(null));
+                    assertSame(fixture.owner.mysql(), plugin.getMysql());
+                    verify(fixture.owner.mysql(), never()).close();
+                } finally { ticket.complete(); }
+                plugin.setMysql(null);
+                verify(fixture.owner.mysql()).close();
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                plugin.setMysql(fixture.owner.mysql());
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner),
+                        "equal identities cannot certify a provider previously closed by the SDK");
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void managerCloseWaitsForTicketBeforeDetachmentAndNativeCallback() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            java.util.concurrent.atomic.AtomicInteger nativeCalls = new java.util.concurrent.atomic.AtomicInteger();
+            try {
+                var closed = fixture.manager.closeSharedRuntimeAsyncCompletion(nativeCalls::incrementAndGet);
+                assertTrue(fixture.manager.hasSharedRuntime(), "live ticket must keep the captured runtime attached");
+                assertFalse(closed.toCompletableFuture().isDone());
+                assertEquals(0, nativeCalls.get());
+                ticket.complete();
+                closed.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertEquals(1, nativeCalls.get());
+                assertFalse(fixture.manager.hasSharedRuntime());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void heldTicketDisableNeverEntersPlatformCleanupOrReopensAfterSettlement() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class);
+                var lifecycle = org.mockito.Mockito.mockConstruction(
+                        com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                fixture.reload.plugin.onDisable();
+                assertTrue(lifecycle.constructed().isEmpty(), "pending producer must retain early platform cleanup");
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                ticket.complete();
+                fixture.reload.plugin.onDisable();
+                assertTrue(lifecycle.constructed().isEmpty(), "later quiescence cannot authorize late platform cleanup");
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                assertTrue(fixture.runtime.backend().isOpen());
+                assertFalse(fixture.manager.getTimer().isShutdown());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void rawAsyncCloseDoesNotSubmitOrMarkRetiringWhileOperationIsHeld() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var submitted = new AtomicReference<Runnable>();
+            try {
+                var close = fixture.runtime.closeAsync(submitted::set);
+                assertNull(submitted.get(), "no final writer may be submitted ahead of producer drain");
+                assertFalse(fixture.runtime.isRetiring());
+                ticket.complete();
+                assertTrue(submitted.get() != null);
+                submitted.get().run();
+                close.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(fixture.runtime.isClosed());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void competingBootstrapCannotPublishRouteAroundExistingTicket() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var other = new UserDataManager(fixture.reload.plugin);
+            try {
+                var backend = new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, fixture.owner.mysql(), null);
+                assertThrows(IllegalStateException.class, () -> new SharedUserDataRuntime(backend,
+                        new com.bencodez.advancedcore.bukkit.user.runtime.BukkitUserCacheOwner(other)));
+                assertNull(other.sharedNativeUserStorageOwner(), "rejected bootstrap must not publish even an initial route");
+                assertSame(fixture.owner, fixture.manager.sharedNativeUserStorageOwner());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); other.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void capacityAndObserverTamperingCannotReleaseProducerCustody() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var tickets = new ArrayList<com.bencodez.advancedcore.api.user.usercache.SharedUserStorageOperation>();
+            try {
+                for (int i = 0; i < 64; i++) {
+                    var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                    assertTrue(ticket != null); tickets.add(ticket);
+                }
+                tickets.getFirst().completion().toCompletableFuture().complete(null);
+                tickets.get(1).completion().toCompletableFuture().cancel(true);
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                tickets.getFirst().complete();
+                var next = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(next != null); tickets.add(next);
+                assertThrows(IllegalStateException.class, () -> tickets.getFirst().withOwner(owner -> null));
+            } finally { tickets.forEach(ticket -> ticket.complete()); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void notificationFailureCannotStrandTheReplacementReservation() {
+        var cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        var previous = mock(SqlUserBackend.class);
+        var replacement = mock(SqlUserBackend.class);
+        when(previous.isOpen()).thenReturn(true); when(replacement.isOpen()).thenReturn(true);
+        var runtime = new SharedUserDataRuntime(previous, cache);
+        doThrow(new IllegalStateException("notification failed")).when(cache).dispatchAllNotifications();
+        assertThrows(IllegalStateException.class,
+                () -> runtime.replaceBackend(replacement, () -> { throw new IllegalStateException("not committed"); }));
+        doNothing().when(cache).dispatchAllNotifications();
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> CompletableFuture.runAsync(
+                () -> runtime.replaceBackend(replacement)).get(5, TimeUnit.SECONDS),
+                "failed notification must release admission for a different worker");
+        assertSame(replacement, runtime.backend());
+    }
+
+    @Test
+    void enteredReplacementDispatcherRemainsInShutdownCustodyUntilItsExit() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var entered = new CountDownLatch(1); var release = new CountDownLatch(1);
+            var submitted = new AtomicReference<Runnable>();
+            var result = new AtomicReference<CompletionStage<Void>>();
+            Thread dispatcher = new Thread(() -> result.set(fixture.manager.replaceSharedSqlBackendAsync(
+                    new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, mock(MySQL.class), null),
+                    () -> {}, task -> {
+                        submitted.set(task); entered.countDown();
+                        try { assertTrue(release.await(5, TimeUnit.SECONDS)); }
+                        catch (InterruptedException failure) { throw new AssertionError(failure); }
+                    })), "entered-storage-dispatcher");
+            try {
+                dispatcher.start(); assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var shutdown = fixture.reload.plugin.captureSharedUserStorageShutdown();
+                assertFalse(shutdown.cleanupPermitted(), "entered dispatch is actual producer custody");
+                assertFalse(shutdown.quiescence().toCompletableFuture().isDone());
+                release.countDown(); dispatcher.join(5000); assertFalse(dispatcher.isAlive());
+                shutdown.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertRequestFailed(result.get());
+                submitted.get().run(); // A stale callback may never arrive; settlement must already be truthful.
+                assertSame(fixture.owner.mysql(), fixture.reload.plugin.getMysql());
+                assertTrue(fixture.runtime.backend().isOpen());
+            } finally { release.countDown(); dispatcher.join(5000); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void ambiguousNativeCloseRetainsShutdownOwnersEvenWhenIdentitiesStillMatch() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                doThrow(new IllegalStateException("close outcome unknown")).when(fixture.owner.mysql()).close();
+                assertThrows(IllegalStateException.class, () -> fixture.reload.plugin.setMysql(null));
+                assertSame(fixture.owner.mysql(), fixture.reload.plugin.getMysql());
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                var shutdown = fixture.reload.plugin.captureSharedUserStorageShutdown();
+                assertFalse(shutdown.cleanupPermitted(), "actor exit cannot certify an ambiguous native close");
+                assertTrue(fixture.runtime.backend().isOpen());
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void successfulManagedReplacementAdmitsOnlyItsNewCoherentNativeOwner() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                var operation = fixture.reload.plugin.beginSharedUserStorageReload(true);
+                fixture.reload.main.getFirst().run(); fixture.reload.async.getFirst().run();
+                fixture.manager.getTimer().submit(() -> {}).get(5, TimeUnit.SECONDS);
+                assertFalse(operation.result().toCompletableFuture().isCompletedExceptionally());
+                var replacement = fixture.reload.plugin.getNativeUserStorageOwner();
+                assertTrue(replacement.mysql() != fixture.owner.mysql());
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(replacement);
+                assertTrue(ticket != null, "managed paired publication must restore only proved replacement eligibility");
+                try { assertSame(replacement, ticket.withOwner(owner -> owner)); }
+                finally { ticket.complete(); }
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void managedSetupReservesBeforeConstructingEvenAfterManagerReassignment() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var other = new UserDataManager(fixture.reload.plugin);
+            try {
+                when(fixture.reload.plugin.getLoadedUserManager().getDataManager()).thenReturn(other);
+                int constructed = mysql.constructed().size();
+                assertThrows(IllegalStateException.class, () -> fixture.reload.plugin.loadUserAPI(UserStorage.MYSQL));
+                assertEquals(constructed, mysql.constructed().size(), "denied setup must not construct an unpublished native provider");
+                verify(fixture.owner.mysql(), never()).close();
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); other.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void quietConversionRestoresEligibilityOnlyForAnUnclosedPredecessor() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class);
+                var tables = org.mockito.Mockito.mockConstruction(com.bencodez.advancedcore.api.user.userstorage.sql.UserTable.class);
+                var databases = org.mockito.Mockito.mockConstruction(Database.class, (database, context) -> {
+                    var sqlite = mock(SQLite.class); when(database.getDB()).thenReturn(sqlite);
+                })) {
+            var fixture = operationFixture();
+            doNothing().when(fixture.reload.plugin).debug(any(String.class));
+            try {
+                when(fixture.reload.plugin.getUserManager().getAllKeys(UserStorage.MYSQL)).thenReturn(new HashMap<>());
+                fixture.reload.plugin.convertDataStorage(UserStorage.MYSQL, UserStorage.SQLITE);
+                assertSame(fixture.owner, fixture.reload.plugin.getNativeUserStorageOwner());
+                assertSame(fixture.owner.mysql(), fixture.reload.plugin.getMysql());
+                verify(fixture.owner.mysql(), never()).close();
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(ticket != null, "conversion must not lose the proved live predecessor");
+                ticket.complete();
+                fixture.reload.plugin.setMysql(fixture.owner.mysql()); // Legacy setter closes even an equal provider.
+                fixture.reload.plugin.convertDataStorage(UserStorage.MYSQL, UserStorage.SQLITE);
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner),
+                        "conversion cannot recertify an old provider after its known close");
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void queuedReplacementObserverCannotHoldShutdownAdmissionOpen() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var queued = new AtomicReference<Runnable>();
+            var observerEntered = new CountDownLatch(1); var releaseObserver = new CountDownLatch(1);
+            var returned = new CountDownLatch(1); var failure = new AtomicReference<Throwable>();
+            var result = fixture.manager.replaceSharedSqlBackendAsync(
+                    new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, mock(MySQL.class), null),
+                    () -> {}, queued::set);
+            result.whenComplete((ignored, error) -> {
+                observerEntered.countDown();
+                try { assertTrue(releaseObserver.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException thrown) { throw new AssertionError(thrown); }
+            });
+            Thread disable = new Thread(() -> {
+                try { fixture.reload.plugin.captureSharedUserStorageShutdown(); }
+                catch (Throwable thrown) { failure.set(thrown); }
+                finally { returned.countDown(); }
+            }, "result-observer-disable");
+            try {
+                disable.start(); assertTrue(observerEntered.await(5, TimeUnit.SECONDS));
+                assertTrue(returned.await(1, TimeUnit.SECONDS), "an arbitrary observer cannot delay lifecycle admission closure");
+            } finally {
+                releaseObserver.countDown(); disable.join(5000); fixture.manager.getTimer().shutdownNow();
+            }
+            assertFalse(disable.isAlive()); assertNull(failure.get());
+        }
+    }
+
+    @Test
+    void pendingNativePredecessorClosePreventsSuccessfulShutdownDecision() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                doNothing().when(fixture.reload.plugin).debug(any(Throwable.class));
+                doThrow(new IllegalStateException("predecessor close unknown")).when(fixture.owner.mysql()).close();
+                var operation = fixture.reload.plugin.beginSharedUserStorageReload(true);
+                fixture.reload.main.getFirst().run(); fixture.reload.async.getFirst().run();
+                fixture.manager.getTimer().submit(() -> {}).get(5, TimeUnit.SECONDS);
+                assertFalse(operation.result().toCompletableFuture().isCompletedExceptionally());
+                var replacement = fixture.reload.plugin.getNativeUserStorageOwner();
+                var shutdown = fixture.reload.plugin.captureSharedUserStorageShutdown();
+                assertFalse(shutdown.cleanupPermitted(), "unknown predecessor ownership must survive actor quiescence");
+                assertSame(replacement, fixture.reload.plugin.getNativeUserStorageOwner());
+                verify(replacement.mysql(), never()).close();
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void liveTicketContinuationReconcilesCapturedOwnerAfterIncompleteShutdown() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                var shutdown = fixture.reload.plugin.captureSharedUserStorageShutdown();
+                assertFalse(shutdown.cleanupPermitted());
+                assertThrows(IllegalStateException.class, () -> fixture.manager.withSharedNativeUserStorage(owner -> owner));
+                var reconciled = CompletableFuture.supplyAsync(() -> ticket.withOwner(owner ->
+                        fixture.manager.withSharedNativeUserStorage(actual -> {
+                            assertSame(fixture.owner, owner); return actual;
+                        }))).get(5, TimeUnit.SECONDS);
+                assertSame(fixture.owner, reconciled);
+                ticket.complete();
+                shutdown.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertFalse(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted());
+                assertTrue(fixture.runtime.backend().isOpen());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void failedNativeRetirementCallbackCannotAuthorizeLaterPlatformCleanup() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                var retirement = fixture.manager.closeSharedRuntimeAsyncCompletion(() -> {
+                    throw new IllegalStateException("native retirement unknown");
+                });
+                assertRequestFailed(retirement);
+                assertFalse(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted(),
+                        "failed native retirement cannot become successful shutdown after actor exit");
+                verify(fixture.owner.mysql(), never()).close();
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void readCallbackRejectsCloseBeforeJoiningAlreadyQueuedWriter() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var queued = new AtomicReference<Runnable>();
+            var accepted = new AtomicReference<CompletionStage<Void>>();
+            try {
+                fixture.runtime.withStorageReadAdmission(() -> {
+                    accepted.set(CompletableFuture.supplyAsync(() -> fixture.runtime.closeAsync(queued::set)).join());
+                    assertTrue(queued.get() != null, "writer accepted while this ordinary reader remains admitted");
+                    assertThrows(IllegalStateException.class, () -> fixture.runtime.closeAsync(Runnable::run),
+                            "a reentrant async observer must reject before coalescing");
+                    assertThrows(IllegalStateException.class, fixture.runtime::close,
+                            "direct close must not wait for the writer while retaining its read lock");
+                    assertFalse(accepted.get().toCompletableFuture().isDone());
+                    return null;
+                });
+                queued.get().run();
+                accepted.get().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertTrue(fixture.runtime.isClosed());
+            } finally {
+                if (queued.get() != null && !fixture.runtime.isClosed()) queued.get().run();
+                fixture.manager.getTimer().shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void directCloseJoinsAcceptedQueuedCloseWithoutASecondReservation() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var queued = new AtomicReference<Runnable>();
+            CompletableFuture<Void> direct = null;
+            try {
+                var async = fixture.runtime.closeAsync(queued::set);
+                assertTrue(queued.get() != null);
+                var entered = new CountDownLatch(1);
+                direct = CompletableFuture.runAsync(() -> { entered.countDown(); fixture.runtime.close(); });
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var waiting = direct;
+                assertThrows(java.util.concurrent.TimeoutException.class, () -> waiting.get(100, TimeUnit.MILLISECONDS),
+                        "direct close must join the queued retirement rather than reject a competing reservation");
+                queued.get().run();
+                async.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                direct.get(5, TimeUnit.SECONDS);
+                assertTrue(fixture.runtime.isClosed());
+            } finally {
+                if (queued.get() != null && !fixture.runtime.isClosed()) queued.get().run();
+                if (direct != null) direct.handle((ok, failure) -> null).get(5, TimeUnit.SECONDS);
+                fixture.manager.getTimer().shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void directCloseRejectsBeforeWaitingOnAsyncCloseHeldByTicket() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var queued = new AtomicReference<Runnable>();
+            try {
+                var async = fixture.runtime.closeAsync(queued::set);
+                assertThrows(IllegalStateException.class, fixture.runtime::close);
+                assertFalse(async.toCompletableFuture().isDone());
+                assertNull(queued.get());
+                assertFalse(fixture.runtime.isRetiring());
+                ticket.complete();
+                assertTrue(queued.get() != null);
+                queued.get().run();
+                async.toCompletableFuture().get(5, TimeUnit.SECONDS);
+                fixture.runtime.close();
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    private static void rejectForeignStopProof(SharedUserDataRuntime.StorageAdmission admission, String name) throws Exception {
+        Method method = java.util.Arrays.stream(admission.getClass().getMethods())
+                .filter(candidate -> candidate.getName().equals(name)).findFirst().orElseThrow();
+        var rejected = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> method.invoke(admission, method.getParameterCount() == 0 ? new Object[0] : new Object[] { new Object() }));
+        assertTrue(rejected.getCause() instanceof IllegalArgumentException);
+    }
+
+    @Test
+    void publicCoordinatorCannotCloseProductionRootsWithoutPrivateProof() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            try {
+                rejectForeignStopProof(fixture.reload.plugin.getSharedUserStorageAdmission(), "closeRoots");
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(ticket != null, "rejected control must leave roots usable");
+                ticket.complete();
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void publicCoordinatorCannotAbortProductionReservationWithoutPrivateProof() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var admission = fixture.reload.plugin.getSharedUserStorageAdmission();
+            var reserved = admission.reserve(fixture.runtime);
+            try {
+                rejectForeignStopProof(admission, "stop");
+                var dispatched = new java.util.concurrent.atomic.AtomicBoolean();
+                reserved.dispatchReplacement(Runnable::run, () -> dispatched.set(true));
+                assertTrue(dispatched.get());
+                assertFalse(admission.isStopping());
+            } finally { reserved.abort(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void zeroTicketPreStorageHookCanUseOrdinaryWorkerStorageBeforeRetirement() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var workerRead = new AtomicReference<CompletableFuture<AdvancedCorePlugin.UserStorageOwner>>();
+            try {
+                doReturn(true).when(fixture.reload.plugin).isLoadUserData();
+                doAnswer(call -> {
+                    var read = CompletableFuture.supplyAsync(() -> fixture.manager.withSharedNativeUserStorage(owner -> owner));
+                    workerRead.set(read); return read.thenApply(owner -> null);
+                }).when(fixture.reload.plugin).onBeforeStorageShutdown();
+                var platform = new com.bencodez.advancedcore.bukkit.runtime.BukkitRuntimePlatform(fixture.reload.plugin);
+                assertTrue(platform.producerShutdown().cleanupPermitted());
+                platform.beforeExecutorShutdown().stream().filter(cleanup -> cleanup.name().equals("user storage"))
+                        .findFirst().orElseThrow().action().run();
+                org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> {
+                    assertSame(fixture.owner, workerRead.get().get(5, TimeUnit.SECONDS));
+                    platform.beforeExecutorShutdownCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                }, "normal pre-storage worker work must remain admitted before final close");
+                assertTrue(fixture.runtime.isClosed());
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void rawAcquisitionCannotAdmitForeignUnboundRuntimeUsingTheSameMysql() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            SharedUserDataRuntime.OperationLease raw = null;
+            try {
+                var cache = mock(UserCacheOwner.class);
+                var admission = fixture.reload.plugin.getSharedUserStorageAdmission();
+                when(cache.storageAdmission()).thenReturn(admission);
+                var foreign = new SharedUserDataRuntime(new BukkitSqlUserBackend(fixture.reload.plugin,
+                        UserStorage.MYSQL, fixture.owner.mysql(), null), cache);
+                raw = foreign.tryBeginOperation(fixture.owner);
+                assertNull(raw, "a matching MySQL object cannot certify an unbound runtime");
+                var legitimate = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(legitimate != null); legitimate.complete();
+            } finally { if (raw != null) raw.settle(null); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void ticketFirstManagerReassignmentRejectsBeforeChangingThePluginField() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var original = fixture.reload.plugin.getLoadedUserManager();
+            setPrivateField(fixture.reload.plugin, "userManager", original);
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                assertThrows(IllegalStateException.class, () -> fixture.reload.plugin.setUserManager(mock(UserManager.class)));
+                assertSame(original, getPrivateField(fixture.reload.plugin, "userManager"));
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void managerFirstReassignmentInvalidatesOldProofWithoutCallingCustomMetadata() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var custom = org.mockito.Mockito.mock(UserManager.class,
+                    org.mockito.Mockito.withSettings().extraInterfaces(Runnable.class));
+            doThrow(new AssertionError("custom metadata callback must not run during acquisition"))
+                    .when(custom).getDataManager();
+            try {
+                fixture.reload.plugin.setUserManager(custom);
+                doReturn(custom).when(fixture.reload.plugin).getLoadedUserManager();
+                org.junit.jupiter.api.Assertions.assertDoesNotThrow(() ->
+                        assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner)));
+                verify(custom, never()).getDataManager();
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void observedShutdownDecisionAlreadyPermitsItsLifecycleOwnedClose() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var paused = new CountDownLatch(1); var release = new CountDownLatch(1);
+            var firstFailure = new AtomicReference<Throwable>(); var secondFailure = new AtomicReference<Throwable>();
+            var secondDone = new CountDownLatch(1); var secondStarted = new CountDownLatch(1);
+            Thread first = new Thread(() -> {
+                try (var snapshots = org.mockito.Mockito.mockConstruction(
+                        com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown.class,
+                        (snapshot, context) -> {
+                            var drain = (CompletionStage<Void>) context.arguments().get(0);
+                            boolean permitted = (boolean) context.arguments().get(1);
+                            when(snapshot.quiescence()).thenReturn(drain);
+                            when(snapshot.cleanupPermitted()).thenAnswer(call -> {
+                                if (Thread.currentThread().getName().equals("first-shutdown-entry")) {
+                                    paused.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS));
+                                }
+                                return permitted;
+                            });
+                        })) { fixture.reload.plugin.captureSharedUserStorageShutdown(); }
+                catch (Throwable failure) { firstFailure.set(failure); }
+            }, "first-shutdown-entry");
+            Thread second = new Thread(() -> {
+                secondStarted.countDown();
+                try {
+                    var decision = fixture.reload.plugin.captureSharedUserStorageShutdown();
+                    assertTrue(decision.cleanupPermitted());
+                    var close = fixture.runtime.storageAdmission().reserveClose(fixture.runtime);
+                    close.abort();
+                } catch (Throwable failure) { secondFailure.set(failure); }
+                finally { secondDone.countDown(); }
+            }, "second-shutdown-entry");
+            try {
+                first.start(); assertTrue(paused.await(5, TimeUnit.SECONDS));
+                second.start(); assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+                if (secondDone.await(1, TimeUnit.SECONDS)) assertNull(secondFailure.get(),
+                        "published permission must already be installed in the close coordinator");
+            } finally {
+                release.countDown(); first.join(5000); second.join(5000); fixture.manager.getTimer().shutdownNow();
+            }
+            assertFalse(first.isAlive()); assertFalse(second.isAlive());
+            assertNull(firstFailure.get()); assertNull(secondFailure.get());
+        }
+    }
+
+    @Test
+    void callerOwnedCoordinatorCannotMintProofForThePluginsNativeOwner() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var other = new UserDataManager(fixture.reload.plugin);
+            try {
+                var authority = new Object();
+                var foreign = new SharedUserDataRuntime.StorageAdmission(authority);
+                foreign.managedProvider(authority, fixture.owner.mysql());
+                var cache = mock(UserCacheOwner.class);
+                when(cache.storageAdmission()).thenReturn(foreign);
+                var backend = new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, fixture.owner.mysql(), null);
+                doAnswer(call -> {
+                    other.bindSharedSqlBackend(backend, call.getArgument(1), call.getArgument(2), call.getArgument(3));
+                    return null;
+                }).when(cache).bindLifecycle(any(), any(), any(), any());
+                var runtime = new SharedUserDataRuntime(backend, cache);
+                when(fixture.reload.plugin.getLoadedUserManager().getDataManager()).thenReturn(other);
+                other.bindSharedRuntime(runtime);
+                boolean installed = foreign.bind(authority, fixture.reload.plugin,
+                        fixture.reload.plugin.getLoadedUserManager(), other, runtime, fixture.owner);
+                assertFalse(installed, "a caller-owned authority must not certify the plugin's actual native provider");
+                assertNull(runtime.tryBeginOperation(fixture.owner));
+            } finally { fixture.manager.getTimer().shutdownNow(); other.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void sameMysqlNewManagerGenerationCannotReuseTheOldRuntimeBinding() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var replacement = new UserDataManager(fixture.reload.plugin);
+            try {
+                when(fixture.reload.plugin.getLoadedUserManager().getDataManager()).thenReturn(replacement);
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                assertNull(fixture.runtime.tryBeginOperation(fixture.owner));
+                var backend = new BukkitSqlUserBackend(fixture.reload.plugin, UserStorage.MYSQL, fixture.owner.mysql(), null);
+                var runtime = new SharedUserDataRuntime(backend,
+                        new com.bencodez.advancedcore.bukkit.user.runtime.BukkitUserCacheOwner(replacement));
+                replacement.bindSharedRuntime(runtime);
+                var ticket = replacement.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(ticket != null, "new coherent generation must remain usable with the same provider");
+                ticket.complete();
+                assertNull(fixture.runtime.tryBeginOperation(fixture.owner));
+            } finally { fixture.manager.getTimer().shutdownNow(); replacement.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void quietManagerSetterPreservesFieldBehaviorAndCanRestoreACoherentBinding() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var original = fixture.reload.plugin.getLoadedUserManager();
+            try {
+                fixture.reload.plugin.setUserManager(null);
+                assertNull(getPrivateField(fixture.reload.plugin, "userManager"));
+                assertNull(fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner));
+                fixture.reload.plugin.setUserManager(original);
+                assertSame(original, getPrivateField(fixture.reload.plugin, "userManager"));
+                var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+                assertTrue(ticket != null); ticket.complete();
+                verify(fixture.owner.mysql(), never()).close();
+            } finally { fixture.manager.getTimer().shutdownNow(); }
+        }
     }
 
     @Test
@@ -450,7 +1212,7 @@ class SharedUserStorageReloadSafetyTest {
         ReloadFixture fixture = publicationFixture();
         UserDataManager manager = new UserDataManager(fixture.plugin);
         when(fixture.plugin.getLoadedUserManager().getDataManager()).thenReturn(manager);
-        manager.bindSharedRuntime(mock(SharedUserDataRuntime.class));
+        manager.bindSharedRuntime(runtimeMockWithRealAdmission());
         manager.getTimer().shutdownNow();
         try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
             var operation = fixture.plugin.beginSharedUserStorageReload(true);
@@ -925,7 +1687,7 @@ class SharedUserStorageReloadSafetyTest {
     @Test
     void dispatcherThrowAfterWriterEntryCannotReleaseReplacementCustody() throws Exception {
         UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class));
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         manager.bindSharedRuntime(runtime);
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         doAnswer(call -> { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null; })
@@ -957,7 +1719,7 @@ class SharedUserStorageReloadSafetyTest {
     @Test
     void runningManagerWriterCannotBeCancelledBeforeActualRetirement() throws Exception {
         UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class));
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         manager.bindSharedRuntime(runtime);
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         doAnswer(call -> { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null; })
@@ -1127,7 +1889,7 @@ class SharedUserStorageReloadSafetyTest {
     void cancelledManagerWriterNeverReplacesAndClearsItsPrivateAdmission() throws Exception {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
         UserDataManager manager = new UserDataManager(plugin);
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         manager.bindSharedRuntime(runtime);
         SqlUserBackend replacement = mock(SqlUserBackend.class);
         AtomicReference<Runnable> queued = new AtomicReference<>();
@@ -1148,7 +1910,7 @@ class SharedUserStorageReloadSafetyTest {
 
     @Test
     void disableSettlesAcceptedNeverRunBeginAndMakesLateCallbackInert() throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         setPrivateField(plugin, "lifecycleLock", new Object());
         UserManager users = mock(UserManager.class);
         UserDataManager manager = mock(UserDataManager.class);
@@ -1181,7 +1943,7 @@ class SharedUserStorageReloadSafetyTest {
     }
 
     private void assertReloadObserverCannotRetireProducer(boolean cancel) throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         setPrivateField(plugin, "lifecycleLock", new Object());
         UserManager users = mock(UserManager.class);
         UserDataManager manager = mock(UserDataManager.class);
@@ -1200,7 +1962,7 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void primaryThreadCompatibilityConversionDelegatesToTheAsyncEntryPoint() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
 		var scheduler = mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
 		when(plugin.getBukkitScheduler()).thenReturn(scheduler);
 		try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
@@ -1239,7 +2001,7 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void sharedStorageReloadExposesAnIncompleteCompletionStageUntilReplacementFinishes() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         setPrivateField(plugin, "lifecycleLock", new Object());
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = mock(UserDataManager.class);
@@ -1258,7 +2020,7 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void publicStorageTypeRemainsPinnedToTheActiveSharedBackendAfterConfigReload() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
 		when(options.getStorageType()).thenReturn(UserStorage.SQLITE);
 		when(plugin.getOptions()).thenReturn(options);
@@ -1418,7 +2180,7 @@ class SharedUserStorageReloadSafetyTest {
 	void sharedBackendReplacementCompletesOnTheManagerWorkerWithoutBlockingTheCaller() throws Exception {
 		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
 		UserDataManager manager = new UserDataManager(plugin);
-		SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+		SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
 		SqlUserBackend replacement = mock(SqlUserBackend.class);
 		when(runtime.isClosed()).thenReturn(false);
 		manager.bindSharedRuntime(runtime);
@@ -1434,7 +2196,7 @@ class SharedUserStorageReloadSafetyTest {
 	void retirementContinuesAfterAnInFlightReplacementFails() throws Exception {
 		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
 		UserDataManager manager = new UserDataManager(plugin);
-		SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+		SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
 		SqlUserBackend replacement = mock(SqlUserBackend.class);
 		when(runtime.isClosed()).thenReturn(false);
 		CountDownLatch replacementStarted = new CountDownLatch(1);
@@ -1469,10 +2231,10 @@ class SharedUserStorageReloadSafetyTest {
 
     @Test
     void directNativeStorageMutationRejectsWhileSharedRuntimeOwnsStorage() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         when(runtime.isClosed()).thenReturn(false);
         manager.bindSharedRuntime(runtime);
         when(plugin.getLoadedUserManager()).thenReturn(users);
@@ -1489,20 +2251,23 @@ class SharedUserStorageReloadSafetyTest {
     void retirementRemainsAnUnsafeReloadWindowUntilBlockingCloseCompletes() throws Exception {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
         UserDataManager manager = new UserDataManager(plugin);
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         CompletableFuture<Void> retirement = new CompletableFuture<>();
         CountDownLatch afterRetirement = new CountDownLatch(1);
         when(runtime.isClosed()).thenReturn(false);
         when(runtime.closeAsync(any())).thenReturn(retirement);
         manager.bindSharedRuntime(runtime);
         try {
-            assertTrue(manager.closeSharedRuntimeAsync(afterRetirement::countDown));
+            var actualRetirement = manager.closeSharedRuntimeAsyncCompletion(afterRetirement::countDown);
+            assertTrue(actualRetirement != null);
             assertTrue(manager.hasSharedRuntimeLifecycle());
             assertTrue(manager.closeSharedRuntimeAsync(() -> {
                 throw new AssertionError("A second caller must join the existing retirement");
             }));
             retirement.complete(null);
             assertTrue(afterRetirement.await(5, TimeUnit.SECONDS));
+            // Callback entry is not actor retirement: await the returned settlement.
+            actualRetirement.toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertFalse(manager.hasSharedRuntimeLifecycle());
         } finally {
             manager.getTimer().shutdownNow();
@@ -1511,10 +2276,10 @@ class SharedUserStorageReloadSafetyTest {
 
     @Test
     void conversionRunsBehindTheRuntimeMaintenanceBarrierInsteadOfTheReloadGuard() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+        AdvancedCorePlugin plugin = pluginMockWithLifecycle();
         UserManager users = mock(UserManager.class);
         UserDataManager manager = new UserDataManager(plugin);
-        SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+        SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
         when(plugin.getUserManager()).thenReturn(users);
 		doReturn(null).when(plugin).getNativeUserStorageOwner();
         when(users.getDataManager()).thenReturn(manager);
@@ -1539,10 +2304,10 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void conversionEnumeratesTheActiveMysqlSourceBeforeOpeningSqlite() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = new UserDataManager(plugin);
-		SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+		SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
 		MySQL activeMysql = mock(MySQL.class);
 		Database temporaryDatabase = mock(Database.class);
 		SQLite temporarySqlite = mock(SQLite.class);
@@ -1595,10 +2360,10 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void conversionRestoresAnActiveMysqlTargetAfterLoadingSqliteSource() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = new UserDataManager(plugin);
-		SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+		SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
 		MySQL activeMysql = mock(MySQL.class);
 		Database temporaryDatabase = mock(Database.class);
 		SQLite temporarySqlite = mock(SQLite.class);
@@ -1648,10 +2413,10 @@ class SharedUserStorageReloadSafetyTest {
 
 	@Test
 	void failedConversionRestoresTargetAndClosesTemporarySource() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, CALLS_REAL_METHODS);
+		AdvancedCorePlugin plugin = pluginMockWithLifecycle();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = new UserDataManager(plugin);
-		SharedUserDataRuntime runtime = mock(SharedUserDataRuntime.class);
+		SharedUserDataRuntime runtime = runtimeMockWithRealAdmission();
 		MySQL activeMysql = mock(MySQL.class);
 		Database temporaryDatabase = mock(Database.class);
 		SQLite temporarySqlite = mock(SQLite.class);
@@ -1761,17 +2526,19 @@ class SharedUserStorageReloadSafetyTest {
 		method.invoke(target, arguments);
 	}
 
-	private static void setPrivateField(Object target, String name, Object value) throws Exception {
-		Field field = target.getClass().getSuperclass().getDeclaredField(name);
-		field.setAccessible(true);
-		field.set(target, value);
-	}
-
-	private static Object getPrivateField(Object target, String name) throws Exception {
-		Field field = target.getClass().getSuperclass().getDeclaredField(name);
-		field.setAccessible(true);
-		return field.get(target);
-	}
+	private static Field privateField(Object target, String name) throws Exception {
+        for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
+            try { var field = type.getDeclaredField(name); field.setAccessible(true); return field; }
+            catch (NoSuchFieldException absent) { /* Continue through test proxy superclasses. */ }
+        }
+        throw new NoSuchFieldException(name);
+    }
+    private static void setPrivateField(Object target, String name, Object value) throws Exception {
+        privateField(target, name).set(target, value);
+    }
+    private static Object getPrivateField(Object target, String name) throws Exception {
+        return privateField(target, name).get(target);
+    }
 
 	private static final class RoutingCacheOwner implements UserCacheOwner {
 		private final UserDataManager manager;
