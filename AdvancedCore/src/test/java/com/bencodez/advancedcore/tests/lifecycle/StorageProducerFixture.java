@@ -28,6 +28,7 @@ public final class StorageProducerFixture {
         } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
         // Let the real metadata owner create and reset its private proof/cohort together.
         Mockito.when(plugin.getSharedUserStorageAdmission()).thenCallRealMethod();
+        Mockito.when(plugin.getUserStorageShutdownManager()).thenCallRealMethod();
     }
     public static AdvancedCorePlugin deepPlugin() {
         var plugin = Mockito.mock(AdvancedCorePlugin.class, Mockito.RETURNS_DEEP_STUBS);

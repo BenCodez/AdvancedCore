@@ -119,6 +119,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
                     storageAdmission = null;
                     storageAdmissionAuthority = null;
                     producerShutdown = null;
+                    userStorageShutdownManager = null;
+                    userStorageShutdownManagerCaptured = false;
                 }
 				advancedCoreShutdownStarted = false;
 				advancedCoreEnableStarted = false;
@@ -447,15 +449,43 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	 */
 	private volatile UserManager userManager;
 
-    /** Preserve the setter API while reserving before an actual manager change. */
+    /** Metadata snapshot for cleanup, independent of later legacy field assignment. */
+    private UserManager userStorageShutdownManager;
+    private boolean userStorageShutdownManagerCaptured;
+    public final UserManager getUserStorageShutdownManager() {
+        synchronized (lifecycleLock) {
+            if (!userStorageShutdownManagerCaptured) {
+                userStorageShutdownManager = getLoadedUserManager();
+                userStorageShutdownManagerCaptured = true;
+            }
+            return userStorageShutdownManager;
+        }
+    }
+
+    /** Preserve quiet legacy assignment after cleanup has captured its storage owner. */
     public void setUserManager(UserManager manager) {
+        synchronized (lifecycleLock) {
+            if (advancedCoreShutdownStarted) { userManager = manager; return; }
+        }
         var admission = getSharedUserStorageAdmission();
-        admission.nativeSetup(storageAdmissionAuthority, () -> {
-            admission.clearBinding(storageAdmissionAuthority);
-            userManager = manager;
-            if (manager != null && manager.getClass() == UserManager.class && manager.getDataManager() != null)
-                manager.getDataManager().refreshSharedOperationBinding();
-        });
+        try {
+            admission.nativeSetup(storageAdmissionAuthority, () -> {
+                synchronized (lifecycleLock) {
+                    if (!advancedCoreShutdownStarted) {
+                        admission.clearBinding(storageAdmissionAuthority);
+                        userStorageShutdownManagerCaptured = false;
+                    }
+                    userManager = manager;
+                    if (!advancedCoreShutdownStarted && manager != null && manager.getClass() == UserManager.class
+                            && manager.getDataManager() != null) manager.getDataManager().refreshSharedOperationBinding();
+                }
+            });
+        } catch (IllegalStateException rejected) {
+            synchronized (lifecycleLock) {
+                if (!advancedCoreShutdownStarted) throw rejected;
+                userManager = manager;
+            }
+        }
     }
 
     /** Closed SDK metadata; custom manager getters are not invoked by optional admission. */
@@ -1518,6 +1548,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		long startedNanos = System.nanoTime();
 		synchronized (lifecycleLock) {
 			if (advancedCoreShutdownStarted || serverDataStartupRejected) return;
+            userStorageShutdownManager = getUserStorageShutdownManager();
 			advancedCoreShutdownStarted = true;
             getSharedUserStorageAdmission().closeRoots(storageAdmissionAuthority);
 		}
@@ -1552,6 +1583,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
         if (captured != null) return captured;
         com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission admission;
         synchronized (lifecycleLock) {
+            if (!advancedCoreShutdownStarted) userStorageShutdownManager = getUserStorageShutdownManager();
             advancedCoreShutdownStarted = true;
             admission = getSharedUserStorageAdmission();
             admission.closeRoots(storageAdmissionAuthority);
@@ -1562,9 +1594,9 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
         var actual = CompletableFuture.allOf(admission.stop(storageAdmissionAuthority).toCompletableFuture(),
                 reload == null ? CompletableFuture.completedFuture(null) : reload.drained,
                 config == null ? CompletableFuture.completedFuture(null) : config.drained);
-        boolean permitted = !userStorageShutdownIncomplete && !userStorageNativeCloseUnconfirmed
-                && admission.nativeStateConfirmed() && actual.isDone()
-                && !actual.isCompletedExceptionally() && (reload == null || !reload.preparedOwner);
+        boolean permitted = actual.isDone() && !actual.isCompletedExceptionally()
+                && !userStorageShutdownIncomplete && !userStorageNativeCloseUnconfirmed
+                && admission.nativeStateConfirmed() && (reload == null || !reload.preparedOwner);
         synchronized (lifecycleLock) {
             if (producerShutdown == null) {
                 var decision = new com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown(
@@ -1578,7 +1610,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
         if (!captured.cleanupPermitted()) {
             if (reload != null && reload.manager != null) reload.manager.retainSharedRuntimeForIncompleteShutdown();
             if (config != null && config.manager != null) config.manager.retainSharedRuntimeForIncompleteShutdown();
-            UserManager users = getLoadedUserManager();
+            UserManager users = getUserStorageShutdownManager();
             if (users != null && users.getDataManager() != null)
                 users.getDataManager().retainSharedRuntimeForIncompleteShutdown();
         }

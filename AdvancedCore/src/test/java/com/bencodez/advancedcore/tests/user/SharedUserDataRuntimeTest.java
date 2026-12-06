@@ -150,6 +150,45 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
+    void backendCloseFailureRetainsUnconfirmedNativeCustody() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        org.mockito.Mockito.doThrow(new IllegalStateException("synthetic backend close uncertainty")).when(backend).close();
+        var close = runtime.closeAsync(Runnable::run);
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> close.toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertFalse(runtime.storageAdmission().nativeStateConfirmed());
+        assertFalse(runtime.isClosed());
+    }
+
+    @Test
+    void incompleteRetentionAfterCloseDispatchPreventsBackendRetirement() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        var queued = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        var close = runtime.closeAsync(queued::set);
+        var beforeWriter = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            beforeWriter.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        }).when(cache).requireBlockingAllowed();
+        Thread writer = new Thread(queued.get(), "retirement-before-write-admission");
+        try {
+            writer.start(); assertTrue(beforeWriter.await(5, TimeUnit.SECONDS));
+            runtime.retainForIncompleteShutdown();
+            release.countDown(); writer.join(5000); assertFalse(writer.isAlive());
+            assertThrows(java.util.concurrent.ExecutionException.class, () -> close.toCompletableFuture().get(5, TimeUnit.SECONDS));
+            org.mockito.Mockito.verify(backend, org.mockito.Mockito.never()).close();
+            assertTrue(backend.isOpen());
+        } finally { release.countDown(); writer.join(5000); }
+    }
+
+    @Test
     void concurrentCloseCannotBypassLaterUnconfirmedPublication() throws Exception {
         SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
         when(predecessor.isOpen()).thenReturn(true);

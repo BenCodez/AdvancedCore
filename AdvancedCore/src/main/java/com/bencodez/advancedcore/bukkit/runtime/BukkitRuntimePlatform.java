@@ -79,7 +79,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         if (inventory != null) addExecutor(owners, inventory.getTimer());
         if (plugin.getPermissionHandler() != null) addExecutor(owners, plugin.getPermissionHandler().getTimer());
         if (rewardHandler != null) addExecutor(owners, rewardHandler.getDelayedTimer());
-        UserManager users = plugin.getLoadedUserManager();
+        UserManager users = plugin.getUserStorageShutdownManager();
         if (users != null && users.getDataManager() != null) addExecutor(owners, users.getDataManager().getTimer());
         // Keep the same non-creating snapshot for retirement that was used to
         // discover the native executor owners.  Shutdown may clear the plugin's

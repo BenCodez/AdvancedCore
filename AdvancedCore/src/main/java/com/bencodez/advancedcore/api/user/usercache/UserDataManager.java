@@ -270,7 +270,10 @@ public class UserDataManager {
             AdvancedCorePlugin.UserStorageOwner owner) {
         SharedSqlRoute route = sharedSqlRoute;
         return sharedRuntime == runtime && !sharedRuntimeRetiring && !sharedRuntimeIncompleteShutdown
-                && route != null && route.backend() == backend && runtime.backend() == backend && route.nativeOwner() == owner;
+                && route != null && route.backend() == backend && runtime.backend() == backend && route.nativeOwner() == owner
+                && backend instanceof com.bencodez.advancedcore.bukkit.user.storage.BukkitSqlUserBackend bridge
+                && owner != null && owner.storageType() == UserStorage.MYSQL
+                && bridge.nativeStorageOwner().mysql() == owner.mysql();
     }
 
     /** Install the SDK's opaque proof after an actual managed binding/cutover. */
@@ -477,6 +480,8 @@ public class UserDataManager {
 			private final AtomicInteger execution = new AtomicInteger();
 			private final java.util.concurrent.atomic.AtomicReference<Throwable> dispatchFailure = new java.util.concurrent.atomic.AtomicReference<>();
 			private final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean();
+            private final java.util.concurrent.atomic.AtomicBoolean dispatchExited = new java.util.concurrent.atomic.AtomicBoolean();
+            void dispatchFinished() { dispatchExited.set(true); finishRetirement(); }
 			@Override public void run() {
 				if (!execution.compareAndSet(0, 1)) return;
 				try { super.run(); }
@@ -494,34 +499,41 @@ public class UserDataManager {
 				if (execution.compareAndSet(0, 2)) super.setException(failure);
 				// An entered writer alone settles custody in its run/finally.
 			}
-			private void finishRetirement() {
-				if (!settled.compareAndSet(false, true)) return;
-				Throwable failure = dispatchFailure.get();
-				try { get(); }
-				catch (java.util.concurrent.ExecutionException thrown) {
-					if (failure == null) failure = thrown.getCause();
-					else if (failure != thrown.getCause()) failure.addSuppressed(thrown.getCause());
-				}
-				catch (InterruptedException thrown) { Thread.currentThread().interrupt(); failure = thrown; }
-				catch (java.util.concurrent.CancellationException thrown) { failure = thrown; }
-				synchronized (UserDataManager.this) {
-					if (sharedRuntimeReplacement == completion) {
-						sharedRuntimeReplacement = null;
-						sharedRuntimeReplacing = false;
-					}
-				}
+            private void finishRetirement() {
+                if (execution.get() != 2 || !dispatchExited.get() || !settled.compareAndSet(false, true)) return;
                 reservation.abort();
-				if (failure == null) completion.complete(null);
-				else completion.completeExceptionally(failure);
-			}
+                reservation.retirement().whenComplete((aborted, retirementFailure) -> {
+                    Throwable failure = dispatchFailure.get();
+                    try { get(); }
+                    catch (java.util.concurrent.ExecutionException thrown) {
+                        if (failure == null) failure = thrown.getCause();
+                        else if (failure != thrown.getCause()) failure.addSuppressed(thrown.getCause());
+                    }
+                    catch (InterruptedException | java.util.concurrent.CancellationException thrown) {
+                        if (thrown instanceof InterruptedException) Thread.currentThread().interrupt();
+                        if (failure == null) failure = thrown;
+                        else if (failure != thrown) failure.addSuppressed(thrown);
+                    }
+                    synchronized (UserDataManager.this) {
+                        if (sharedRuntimeReplacement == completion) {
+                            sharedRuntimeReplacement = null;
+                            sharedRuntimeReplacing = false;
+                        }
+                    }
+                    if (failure == null) completion.complete(null);
+                    else completion.completeExceptionally(failure);
+                });
+            }
 		};
         reservation.retirement().thenAccept(aborted -> {
             if (aborted) writer.cancel(false); // A callback that never runs must still settle its queued outcome.
         });
         reservation.readiness().whenComplete((ignored, drainFailure) -> {
-            if (drainFailure != null) { writer.dispatchFailed(drainFailure); return; }
-            try { reservation.dispatchReplacement(dispatch, writer); }
-            catch (RuntimeException | Error failure) { writer.dispatchFailed(failure); }
+            try {
+                if (drainFailure != null) writer.dispatchFailed(drainFailure);
+                else reservation.dispatchReplacement(dispatch, writer);
+            } catch (RuntimeException | Error failure) { writer.dispatchFailed(failure); }
+            finally { writer.dispatchFinished(); }
         });
         return observeStorageResult(completion, runtime.storageAdmission());
 	}

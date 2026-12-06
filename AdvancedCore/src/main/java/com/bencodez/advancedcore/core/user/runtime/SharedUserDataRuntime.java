@@ -188,7 +188,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
             synchronized (this) {
                 if (proof != authority) throw new IllegalArgumentException("Invalid storage authority");
                 rootsClosed = true;
-                queued = transition != null && transition.thread == null ? transition : null;
+                queued = transition != null && transition.thread == null
+                        && !(transition.closing && lifecycleCloseAllowed()) ? transition : null;
                 settled = leases == 0 && transition == null;
             }
             if (queued != null) queued.abort();
@@ -294,8 +295,13 @@ public final class SharedUserDataRuntime implements AutoCloseable {
             }
             /** Captures native cleanup in the same actor as runtime retirement. */
             public CompletionStage<Void> closeRuntime(Executor executor, Runnable nativeCleanup) {
+                return closeRuntimeInternal(executor, Objects.requireNonNull(nativeCleanup, "nativeCleanup"));
+            }
+            private CompletionStage<Void> closeRuntime(Executor executor) {
+                return closeRuntimeInternal(executor, null);
+            }
+            private CompletionStage<Void> closeRuntimeInternal(Executor executor, Runnable nativeCleanup) {
                 Objects.requireNonNull(executor, "executor");
-                Objects.requireNonNull(nativeCleanup, "nativeCleanup");
                 if (runtime == null) return CompletableFuture.failedStage(
                         new IllegalStateException("Runtime retirement requires a captured runtime"));
                 try { claimDispatch(true); }
@@ -305,16 +311,23 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                     try {
                         dispatchStorage(executor::execute, () -> {
                             Throwable failure = null;
-                            boolean entered = false;
+                            boolean entered = false, nativeStarted = false;
                             try {
                                 enter(runtime);
                                 entered = true;
-                                synchronized (StorageAdmission.this) { eligibleProvider = null; }
-                                runtime.closeAsync(Runnable::run).toCompletableFuture().join();
-                                nativeCleanup.run();
+                                synchronized (StorageAdmission.this) {
+                                    if (knownBinding != null && knownBinding.runtime == runtime) knownBinding = null;
+                                }
+                                runtime.requestClose(Runnable::run, false).toCompletableFuture().join();
+                                if (nativeCleanup != null) {
+                                    synchronized (StorageAdmission.this) { eligibleProvider = null; knownBinding = null; }
+                                    nativeStarted = true;
+                                    nativeCleanup.run();
+                                }
                             } catch (Throwable thrown) {
                                 failure = thrown;
-                                if (entered) synchronized (StorageAdmission.this) { nativeUnconfirmed = true; }
+                                if (nativeStarted || runtime.backendCloseStarted && !runtime.closed)
+                                    synchronized (StorageAdmission.this) { nativeUnconfirmed = true; }
                             } finally { if (entered) close(); }
                             Throwable dispatchFailure = closeDispatchFailure.get();
                             if (failure != null && dispatchFailure != null && failure != dispatchFailure)
@@ -439,6 +452,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     }
 
     private final UserCacheOwner cacheOwner;
+    private volatile boolean backendCloseStarted;
     private final StorageAdmission admission;
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock(true);
     private final ConcurrentHashMap<UUID, UserLockCell> userLocks = new ConcurrentHashMap<>();
@@ -805,7 +819,16 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 	}
 
     public CompletionStage<Void> closeAsync(Executor executor) {
-        return requestClose(executor, false);
+        var observed = new CompletableFuture<Void>();
+        requestClose(executor, false).whenComplete((ignored, failure) -> {
+            Runnable publish = () -> {
+                if (failure == null) observed.complete(null);
+                else observed.completeExceptionally(failure);
+            };
+            if (admission.isStopping()) CompletableFuture.runAsync(publish);
+            else publish.run();
+        });
+        return observed.minimalCompletionStage();
     }
 
     private CompletionStage<Void> requestClose(Executor executor, boolean synchronous) {
@@ -833,7 +856,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         scope.readiness().whenComplete((ready, rejected) -> {
             if (rejected != null) { result.completeExceptionally(rejected); return; }
             retiring.set(true);
-            scope.closeRuntime(executor, () -> {}).whenComplete((ignored, failure) -> {
+            scope.closeRuntime(executor).whenComplete((ignored, failure) -> {
                 if (failure == null) result.complete(null);
                 else result.completeExceptionally(failure);
             });
@@ -866,6 +889,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 							cacheOwner.clearAfterFlush();
 							cacheOwner.shutdown();
 							retryPendingBackendClose();
+                            backendCloseStarted = true;
 							backend.close();
                             closed = true;
                         }
