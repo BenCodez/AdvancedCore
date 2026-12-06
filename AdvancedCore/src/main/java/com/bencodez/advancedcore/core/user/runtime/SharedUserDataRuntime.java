@@ -28,6 +28,31 @@ import com.bencodez.simpleapi.sql.data.DataValue;
 
 /** Coordinates one existing cache/queue and its SQL provider; storage work runs on a worker. */
 public final class SharedUserDataRuntime implements AutoCloseable {
+    /** Opaque, writer-bound lifetime for the optional paired route preparation. */
+    public final class BindingAdmission {
+        private int phase; // 0 preparing, 1 publishing, 2 closed
+        private final SqlUserBackend replacement;
+        private BindingAdmission(SqlUserBackend replacement) { this.replacement = replacement; }
+        public void validatePreparation(SqlUserBackend expected) {
+            if (expected != replacement) throw new IllegalArgumentException("Prepared route does not match replacement");
+            if (!lifecycle.isWriteLockedByCurrentThread() || phase != 0)
+                throw new IllegalStateException("Route preparation is outside its writer");
+        }
+        public Runnable preparedCommit(Runnable metadata) {
+            validatePreparation(replacement);
+            Objects.requireNonNull(metadata, "metadata");
+            return new Runnable() {
+                private boolean used;
+                @Override public void run() {
+                    if (!lifecycle.isWriteLockedByCurrentThread() || phase != 1 || used)
+                        throw new IllegalStateException("Prepared route is expired or already committed");
+                    used = true;
+                    metadata.run();
+                }
+            };
+        }
+    }
+
     private final UserCacheOwner cacheOwner;
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock(true);
     private final ConcurrentHashMap<UUID, UserLockCell> userLocks = new ConcurrentHashMap<>();
@@ -37,6 +62,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         private int references;
     }
     private final AtomicBoolean retiring = new AtomicBoolean();
+    private volatile boolean publicationUnconfirmed;
+    private volatile boolean incompleteShutdown;
     private final Object closeLock = new Object();
     private volatile SqlUserBackend backend;
     /** A replacement whose close failed remains here for a later safe retry. */
@@ -246,13 +273,30 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 		replaceBackend(replacement, () -> {});
 	}
 
-	/** Replace the route and publish its platform owner before releasing lifecycle admission. */
+	/** Legacy callback semantics: a throwing callback cancels retirement and retains the predecessor route. */
 	public void replaceBackend(SqlUserBackend replacement, Runnable afterReplacement) {
+		Objects.requireNonNull(afterReplacement, "afterReplacement");
+		replaceBackendInternal(replacement, commit -> { afterReplacement.run(); commit.run(); },
+				() -> {}, () -> false, false);
+	}
+
+	/** SDK paired cutover: prepare first, then commit both routes inside the publisher's admission transition. */
+	public void replaceBackend(SqlUserBackend replacement, java.util.function.Consumer<Runnable> publishNative,
+			Runnable afterCommit, java.util.function.BooleanSupplier nativePublished) {
+		replaceBackendInternal(replacement, publishNative, afterCommit, nativePublished, true);
+	}
+
+	private void replaceBackendInternal(SqlUserBackend replacement, java.util.function.Consumer<Runnable> publishNative,
+			Runnable afterCommit, java.util.function.BooleanSupplier nativePublished, boolean prepareBinding) {
 		rejectReentrantTransition();
 		cacheOwner.requireBlockingAllowed();
 		Objects.requireNonNull(replacement, "replacement");
-		Objects.requireNonNull(afterReplacement, "afterReplacement");
-		boolean generationReplaced = false;
+		Objects.requireNonNull(publishNative, "publishNative");
+		Objects.requireNonNull(afterCommit, "afterCommit");
+		Objects.requireNonNull(nativePublished, "nativePublished");
+		boolean[] generationReplaced = { false };
+		boolean publicationAttempted = false;
+		BindingAdmission admission = new BindingAdmission(replacement);
 		lifecycle.writeLock().lock();
 		try {
 			requireOpen();
@@ -260,27 +304,55 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 			if (replacement == backend) return;
 			if (!replacement.isOpen()) throw new IllegalArgumentException("replacement backend is closed");
 			cacheOwner.beginRetirement();
+			SqlUserBackend previous = backend;
+			Throwable publicationFailure = null;
 			try {
 				flushAllInternal();
 				cacheOwner.clearAfterFlush();
-				SqlUserBackend previous = backend;
-				afterReplacement.run();
-				cacheOwner.bindBackend(replacement);
-				backend = replacement;
-				generationReplaced = true;
-				try { previous.close(); }
-				catch (RuntimeException | Error failure) {
-					// The replacement is already published and owns the active route.
-					// Retain the old backend for a later close retry, but never report this
-					// as a failed replacement: callers must not tear down the live owner.
-					pendingBackendClose = previous;
-				}
+				Runnable prepared = prepareBinding ? cacheOwner.prepareBackendBinding(replacement, admission) : null;
+				boolean[] publicationOpen = { true }, commitRequested = { false };
+				Runnable bindRoute = () -> {
+					if (prepared == null) cacheOwner.bindBackend(replacement);
+					else prepared.run();
+					backend = replacement;
+					generationReplaced[0] = true;
+				};
+				Runnable commit = () -> {
+					if (!lifecycle.isWriteLockedByCurrentThread() || !publicationOpen[0])
+						throw new IllegalStateException("Prepared route commit is outside its publication writer");
+					if (commitRequested[0]) throw new IllegalStateException("Shared route commit already requested");
+					commitRequested[0] = true;
+					if (prepared != null) bindRoute.run();
+				};
+				publicationAttempted = true;
+				admission.phase = 1;
+				try { publishNative.accept(commit); }
+				finally { publicationOpen[0] = false; admission.phase = 2; }
+				if (!commitRequested[0]) throw new IllegalStateException("Native publisher did not commit the shared route");
+				// Existing extension hooks may block or fail. They retain writer
+				// custody but never run inside the native publisher's short monitor.
+				if (prepared == null) bindRoute.run();
+				afterCommit.run();
 			} catch (RuntimeException | Error failure) {
-				cacheOwner.cancelRetirement();
+				publicationFailure = failure;
+				if (!generationReplaced[0] && publicationAttempted && nativePublished.getAsBoolean()) {
+					publicationUnconfirmed = true;
+					retiring.set(true);
+				} else if (!generationReplaced[0]) cacheOwner.cancelRetirement();
 				throw failure;
+			} finally {
+				if (generationReplaced[0]) {
+					try { previous.close(); }
+					catch (RuntimeException | Error closeFailure) {
+						pendingBackendClose = previous;
+						if (publicationFailure != null && publicationFailure != closeFailure)
+							publicationFailure.addSuppressed(closeFailure);
+					}
+				}
 			}
 		} finally {
-			if (generationReplaced) {
+			admission.phase = 2;
+			if (generationReplaced[0] || publicationUnconfirmed) {
 				try { cacheOwner.discardAllNotifications(); }
 				finally { lifecycle.writeLock().unlock(); }
 			} else {
@@ -320,6 +392,12 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     public boolean isClosed() { return closed; }
     public boolean isRetiring() { return retiring.get(); }
 
+    /** Fence fresh admissions without closing owners or revoking admitted reentrant work. */
+    public void retainForIncompleteShutdown() {
+        incompleteShutdown = true;
+        retiring.set(true);
+    }
+
 	/** Admit a native bulk operation for the life of its provider access. */
 	public <T> T withStorageReadAdmission(Supplier<T> operation) {
 		Objects.requireNonNull(operation, "operation");
@@ -329,6 +407,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     public CompletionStage<Void> closeAsync(Executor executor) {
         Objects.requireNonNull(executor, "executor");
         rejectReentrantTransition();
+        if (publicationUnconfirmed || incompleteShutdown) return CompletableFuture.failedFuture(
+                new IllegalStateException("Storage publication is unconfirmed; retaining owners until restart"));
         CompletableFuture<Void> result;
         synchronized (closeLock) {
             if (closeAttempt != null && !closeAttempt.isCompletedExceptionally()) return closeAttempt.minimalCompletionStage();
@@ -342,6 +422,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
                     cacheOwner.requireBlockingAllowed();
                     lifecycle.writeLock().lock();
                     try {
+                        if (publicationUnconfirmed || incompleteShutdown) throw new IllegalStateException(
+                                "Storage publication is unconfirmed; retaining owners until restart");
                         if (!closed) {
 							cacheOwner.beginRetirement();
                             flushAllInternal();
