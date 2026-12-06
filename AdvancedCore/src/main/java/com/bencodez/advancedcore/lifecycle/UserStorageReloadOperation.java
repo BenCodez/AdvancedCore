@@ -9,8 +9,11 @@ import java.util.concurrent.CompletionStage;
  * Quiescence does not imply successful platform shutdown or native owner close.
  * Quiescence notifications, and disable-result notifications, use the existing
  * CompletableFuture executor so observer code cannot hold lifecycle admission.
- * Normal result callbacks retain the producer completion thread after its
- * storage custody has retired. Consumer callback bodies are not producer work.
+ * Normal result callbacks retain the finalization thread; unrelated config
+ * callbacks or entered dispatchers may still retain quiescence. Await the
+ * quiescence view before treating all producer handoffs as retired.
+ * Unconfirmed unpublished-resource cleanup can require retained ownership even
+ * after producer quiescence; it must not block the platform disable thread.
  */
 public final class UserStorageReloadOperation {
     private final CompletionStage<Void> result;

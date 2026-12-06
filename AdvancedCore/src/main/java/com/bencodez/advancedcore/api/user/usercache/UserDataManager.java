@@ -64,6 +64,9 @@ public class UserDataManager {
 	private volatile boolean sharedRuntimeRetiring;
 	/** The one in-flight retirement, retained so lifecycle callers can await it safely. */
 	private volatile CompletionStage<Void> sharedRuntimeRetirement;
+	/** Exact owner remains reachable while the active route is detached for retirement. */
+	private SharedUserDataRuntime sharedRuntimeRetirementOwner;
+	private boolean sharedRuntimeIncompleteShutdown;
 	private final AtomicReference<Throwable> lastDeferredStorageFailure = new AtomicReference<>();
 	private final AtomicLong sharedNotificationGeneration = new AtomicLong();
 	private volatile boolean sharedNotificationsClosed;
@@ -347,7 +350,7 @@ public class UserDataManager {
 	/** Register the one runtime that owns the shared route for this manager. */
 	public final synchronized void bindSharedRuntime(SharedUserDataRuntime runtime) {
 		Objects.requireNonNull(runtime, "runtime");
-		if (sharedRuntimeRetiring) {
+		if (sharedRuntimeRetiring || sharedRuntimeIncompleteShutdown) {
 			throw new IllegalStateException("Shared user runtime retirement is still in progress");
 		}
 		if (sharedRuntime != null && !sharedRuntime.isClosed()) {
@@ -422,7 +425,7 @@ public class UserDataManager {
 		CompletableFuture<Void> completion = new CompletableFuture<>();
 		synchronized (this) {
 			runtime = sharedRuntime;
-			if (runtime == null || sharedRuntimeRetiring) {
+			if (runtime == null || sharedRuntimeRetiring || sharedRuntimeIncompleteShutdown) {
 				completion.completeExceptionally(new IllegalStateException(
 						"Shared user storage is retiring and cannot be reloaded"));
 				return completion.minimalCompletionStage();
@@ -440,6 +443,7 @@ public class UserDataManager {
 			return null;
 		}) {
 			private final AtomicInteger execution = new AtomicInteger();
+			private final java.util.concurrent.atomic.AtomicReference<Throwable> dispatchFailure = new java.util.concurrent.atomic.AtomicReference<>();
 			private final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean();
 			@Override public void run() {
 				if (!execution.compareAndSet(0, 1)) return;
@@ -453,11 +457,19 @@ public class UserDataManager {
 			@Override protected void done() {
 				if (execution.get() == 2) finishRetirement();
 			}
+			void dispatchFailed(Throwable failure) {
+				dispatchFailure.compareAndSet(null, failure);
+				if (execution.compareAndSet(0, 2)) super.setException(failure);
+				// An entered writer alone settles custody in its run/finally.
+			}
 			private void finishRetirement() {
 				if (!settled.compareAndSet(false, true)) return;
-				Throwable failure = null;
+				Throwable failure = dispatchFailure.get();
 				try { get(); }
-				catch (java.util.concurrent.ExecutionException thrown) { failure = thrown.getCause(); }
+				catch (java.util.concurrent.ExecutionException thrown) {
+					if (failure == null) failure = thrown.getCause();
+					else if (failure != thrown.getCause()) failure.addSuppressed(thrown.getCause());
+				}
 				catch (InterruptedException thrown) { Thread.currentThread().interrupt(); failure = thrown; }
 				catch (java.util.concurrent.CancellationException thrown) { failure = thrown; }
 				synchronized (UserDataManager.this) {
@@ -472,8 +484,7 @@ public class UserDataManager {
 		};
 		try { dispatch.accept(writer); }
 		catch (RuntimeException | Error failure) {
-			completion.completeExceptionally(failure);
-			writer.cancel(false);
+			writer.dispatchFailed(failure);
 		}
 		return completion.minimalCompletionStage();
 	}
@@ -484,7 +495,19 @@ public class UserDataManager {
 	 * progress even though the runtime is no longer available for new work.
 	 */
 	public final synchronized boolean hasSharedRuntimeLifecycle() {
-		return sharedRuntimeRetiring || hasSharedRuntime();
+		return sharedRuntimeIncompleteShutdown || sharedRuntimeRetiring || hasSharedRuntime();
+	}
+
+	/**
+	 * Retain active/retiring owners and reject fresh work after incomplete disable.
+	 * Native cleanup admitted before this transition is not interrupted; its
+	 * original retirement stage still reports its actual completion or failure.
+	 */
+	public final synchronized void retainSharedRuntimeForIncompleteShutdown() {
+		sharedRuntimeIncompleteShutdown = true;
+		if (sharedRuntime != null) sharedRuntime.retainForIncompleteShutdown();
+		if (sharedRuntimeRetirementOwner != null && sharedRuntimeRetirementOwner != sharedRuntime)
+			sharedRuntimeRetirementOwner.retainForIncompleteShutdown();
 	}
 
 	/**
@@ -509,6 +532,8 @@ public class UserDataManager {
 		SharedUserDataRuntime runtime;
 		CompletableFuture<Void> completion;
 		synchronized (this) {
+			if (sharedRuntimeIncompleteShutdown) return CompletableFuture.failedFuture(
+					new IllegalStateException("Shared user storage is retained until restart"));
 			if (sharedRuntimeReplacing) {
 				CompletionStage<Void> replacement = sharedRuntimeReplacement;
 				// A failed replacement leaves the old runtime and native owner alive.
@@ -526,6 +551,7 @@ public class UserDataManager {
             // An already-running callback retains its lifecycle read admission and
             // finishes before the runtime's final writer can close storage.
             closeSharedUserDataNotifications();
+			sharedRuntimeRetirementOwner = runtime;
 			sharedRuntime = null;
 			sharedRuntimeRetiring = true;
 			completion = new CompletableFuture<>();
@@ -535,10 +561,26 @@ public class UserDataManager {
 			if (failure != null) {
 				synchronized (this) {
 					if (sharedRuntime == null) sharedRuntime = runtime;
+					if (sharedRuntimeRetirementOwner == runtime) sharedRuntimeRetirementOwner = null;
 					sharedRuntimeRetiring = false;
 				}
 				reportDeferredStorageFailure(failure);
 				completion.completeExceptionally(failure);
+				return;
+			}
+			IllegalStateException retainedFailure = null;
+			synchronized (this) {
+				// This check is native callback admission. Retention may not revoke
+				// a callback admitted here; its real completion still owns settlement.
+				if (sharedRuntimeIncompleteShutdown) {
+					sharedRuntimeRetiring = false;
+					// Keep the exact retired runtime/native owner until restart.
+					retainedFailure = new IllegalStateException("Shared user storage is retained until restart");
+				}
+			}
+			if (retainedFailure != null) {
+				reportDeferredStorageFailure(retainedFailure);
+				completion.completeExceptionally(retainedFailure);
 				return;
 			}
 			Throwable cleanupFailure = null;
@@ -546,7 +588,10 @@ public class UserDataManager {
 			catch (RuntimeException | Error failureAfterRetirement) {
 				cleanupFailure = failureAfterRetirement;
 				reportDeferredStorageFailure(cleanupFailure);
-			} finally { synchronized (this) { sharedRuntimeRetiring = false; } }
+			} finally { synchronized (this) {
+				if (sharedRuntimeRetirementOwner == runtime) sharedRuntimeRetirementOwner = null;
+				sharedRuntimeRetiring = false;
+			} }
 			if (cleanupFailure == null) completion.complete(null);
 			else completion.completeExceptionally(cleanupFailure);
 		});

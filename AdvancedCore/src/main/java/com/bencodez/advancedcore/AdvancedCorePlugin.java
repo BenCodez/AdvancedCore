@@ -259,6 +259,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private final ArrayList<NativeUserStorageClose> pendingNativeUserStorageCloses = new ArrayList<>();
 	/** Coalesces public storage reload requests while a replacement is being prepared. */
 	private volatile ReloadAttempt userStorageReloadAttempt;
+	private volatile ReloadAttempt configReloadAttempt;
 	private volatile boolean userStorageShutdownIncomplete;
 	/**
 	 * Storage-backed tab completion cannot enumerate the user provider on the
@@ -1445,14 +1446,16 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			if (advancedCoreShutdownStarted || serverDataStartupRejected) return;
 			advancedCoreShutdownStarted = true;
 		}
-		ReloadAttempt reload = userStorageReloadAttempt;
-		if (reload != null) {
-			reload.stop();
-			if (userStorageShutdownIncomplete || !reload.drained.isDone() || reload.preparedOwner) {
-				userStorageShutdownIncomplete = true;
-				getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
-				return;
-			}
+		ReloadAttempt reload = userStorageReloadAttempt, config = configReloadAttempt;
+		if (reload != null) reload.stop();
+		if (config != null) config.stop();
+		if (userStorageShutdownIncomplete || (reload != null && (!reload.drained.isDone() || reload.preparedOwner))
+				|| (config != null && !config.drained.isDone())) {
+			userStorageShutdownIncomplete = true;
+			if (reload != null && reload.manager != null) reload.manager.retainSharedRuntimeForIncompleteShutdown();
+			if (config != null && config.manager != null) config.manager.retainSharedRuntimeForIncompleteShutdown();
+			getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
+			return;
 		}
 		try {
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
@@ -1675,22 +1678,26 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			if (advancedCoreShutdownStarted || userStorageShutdownIncomplete
 					|| (current != null && current.retainedReplacement != null && current.isSealed()))
 				return rejectedStorageReload(current);
-			if (current != null && !current.isSealed()) {
-				if (userStorage) return current.storageRequested && !current.result.isDone()
-						? current.operation : rejectedStorageReload(current);
-				config = current.reserve(() -> {
-					try { reloadAdvancedCoreNow(false); configResult.complete(null); }
-					catch (Throwable failure) { configResult.completeExceptionally(failure); }
-					finally { configDrain.complete(null); }
-				}, () -> {
-					configResult.completeExceptionally(new IllegalStateException("Reload admission is closed"));
-					configDrain.complete(null);
-				});
-				if (config != null) selected = current;
+			if (userStorage && current != null && !current.isSealed())
+				return !current.result.isDone() ? current.operation : rejectedStorageReload(current);
+			if (!userStorage) {
+				ReloadAttempt configOwner = current != null && !current.isSealed() ? current : configReloadAttempt;
+				if (configOwner != null && !configOwner.isSealed()) {
+					config = configOwner.reserve(() -> {
+						try { reloadAdvancedCoreNow(false); configResult.complete(null); }
+						catch (Throwable failure) { configResult.completeExceptionally(failure); }
+						finally { configDrain.complete(null); }
+					}, () -> {
+						configResult.completeExceptionally(new IllegalStateException("Reload admission is closed"));
+						configDrain.complete(null);
+					});
+					if (config != null) selected = configOwner;
+				}
 			}
 			if (selected == null) {
 				selected = new ReloadAttempt(userStorage);
-				userStorageReloadAttempt = selected;
+				if (userStorage) userStorageReloadAttempt = selected;
+				else configReloadAttempt = selected;
 			}
 		}
 		if (config != null) {
@@ -1725,6 +1732,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				new com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation(observedResult, observedDrain);
 		final java.util.concurrent.atomic.AtomicBoolean resultDelivered = new java.util.concurrent.atomic.AtomicBoolean();
 		final boolean storageRequested;
+		volatile Thread resultThread;
 		final java.util.ArrayList<ReloadCallback> callbacks = new java.util.ArrayList<>();
 		volatile boolean stopping;
 		private boolean sealed;
@@ -1738,6 +1746,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		final UserDataManager manager;
 		ReloadAttempt(boolean storageRequested) {
 			this.storageRequested = storageRequested;
+			result.whenComplete((value, failure) -> resultThread = Thread.currentThread());
 			// New quiescence observers must never execute inside producer retirement.
 			drained.whenComplete((ignored, failure) -> CompletableFuture.runAsync(() -> observedDrain.complete(null)));
 			UserManager users = getLoadedUserManager();
@@ -1779,7 +1788,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				complete = callbacks.isEmpty() && result.isDone();
 				if (complete) sealed = true;
 			}
-			if (complete) { drained.complete(null); deliverResult(); }
+			if (complete) drained.complete(null);
+			if (stopping || resultThread == Thread.currentThread()) deliverResult();
 		}
 
 		void deliverResult() {

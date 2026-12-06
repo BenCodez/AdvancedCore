@@ -41,6 +41,38 @@ import com.bencodez.simpleapi.sql.data.DataValueString;
 
 class SharedUserDataRuntimeTest {
     @Test
+    void committedPredecessorRetiresWhenAfterCommitThrows() {
+        assertCommittedCleanupAfterFailure(false);
+    }
+
+    @Test
+    void committedPredecessorRetiresWhenPublisherThrowsAfterCommit() {
+        assertCommittedCleanupAfterFailure(true);
+    }
+
+    private void assertCommittedCleanupAfterFailure(boolean publisherFails) {
+        SqlUserBackend a = mock(SqlUserBackend.class), b = mock(SqlUserBackend.class);
+        when(a.isOpen()).thenReturn(true);
+        when(b.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        when(cache.prepareBackendBinding(org.mockito.ArgumentMatchers.same(b), org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(call -> call.getArgument(1, SharedUserDataRuntime.BindingAdmission.class)
+                        .preparedCommit(() -> cache.bindBackend(b)));
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(a, cache);
+        IllegalStateException original = new IllegalStateException("post-commit hook");
+        org.mockito.Mockito.doThrow(new IllegalStateException("first predecessor close")).doNothing().when(a).close();
+        assertSame(original, assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(b,
+                commit -> { commit.run(); if (publisherFails) throw original; },
+                () -> { if (!publisherFails) throw original; }, () -> true)));
+        assertSame(b, runtime.backend());
+        verify(a).close();
+        runtime.closeAsync(Runnable::run).toCompletableFuture().join();
+        verify(a, times(2)).close();
+        verify(b).close();
+    }
+
+    @Test
     void preparedCommitCannotBeReplayedAfterThePublisherReturns() {
         SqlUserBackend predecessor = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
         when(predecessor.isOpen()).thenReturn(true);
