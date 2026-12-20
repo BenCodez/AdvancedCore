@@ -27,6 +27,14 @@ import com.bencodez.simpleapi.file.YMLFile;
  * The Class ServerData.
  */
 public class ServerData extends YMLFile {
+	// The first durable replacement can run after Bukkit closes the plugin JAR.
+	// Resolve both the helper and its exception type while the owner is loading.
+	// Class literals perform no file operations and follow downstream shading.
+	static {
+		DurableFiles.class.getName();
+		DurableFiles.PublishedException.class.getName();
+	}
+
 	// Selected only while the checked publisher owns this monitor. Publication
 	// visibility and its durable acknowledgement are separate outcomes.
 	private org.bukkit.configuration.file.FileConfiguration finalDataSnapshot;

@@ -392,7 +392,13 @@ public class FullInventoryHandler {
 			try {
 				reservations.keySet().forEach(id -> overflowPublications.computeIfPresent(id,
 						(key, count) -> count == 1 ? null : count - 1));
-				if (failure == null) reservations.forEach(this::promoteReservedOverflowLocked);
+				// A method reference links ReservedOverflow even for an empty map.
+				// After plugin disable the loader may already have closed its JAR.
+				if (failure == null) {
+					for (var entry : reservations.entrySet()) {
+						promoteReservedOverflowLocked(entry.getKey(), entry.getValue());
+					}
+				}
 			} finally { deliveryLock.writeLock().unlock(); }
 			if (failure == null) reservations.keySet().forEach(id -> completeReplayOverflow(id, null));
 		});
