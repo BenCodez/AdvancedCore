@@ -3,6 +3,7 @@ package com.bencodez.advancedcore.tests.lifecycle;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -23,6 +24,7 @@ import com.bencodez.advancedcore.AdvancedCorePlugin;
 import com.bencodez.advancedcore.api.item.FullInventoryHandler;
 import com.bencodez.advancedcore.data.ServerData;
 import com.bencodez.simpleapi.file.DurableFiles;
+import com.bencodez.simpleapi.scheduler.BukkitScheduler;
 
 class ShutdownClassLoadingTest {
     @Test
@@ -55,7 +57,8 @@ class ShutdownClassLoadingTest {
         when(plugin.getDataFolder()).thenReturn(directory.toFile());
         Object owner;
         java.lang.reflect.Method force;
-        try (var loader = new HandlerLoader(ServerData.class, DurableFiles.class)) {
+        try (var scheduler = mockConstruction(BukkitScheduler.class);
+                var loader = new HandlerLoader(ServerData.class, DurableFiles.class)) {
             var type = loader.loadClass(ServerData.class.getName());
             owner = type.getConstructor(AdvancedCorePlugin.class).newInstance(plugin);
             force = type.getDeclaredMethod("forceDirectory", Path.class);
