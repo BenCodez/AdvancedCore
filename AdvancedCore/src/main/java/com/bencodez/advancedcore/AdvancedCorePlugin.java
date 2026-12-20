@@ -1558,16 +1558,24 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 
 	private void registerDialogs(ClassLoader loader) {
 		dialogService = null;
+		UniDialogService candidate = null;
 		try {
 			// Older SimpleAPI builds can register an incompatible listener without throwing.
 			if (!hasDialogEvent(loader, "io.papermc.paper.event.player.PlayerCustomClickEvent")
 					&& !hasDialogEvent(loader, "org.bukkit.event.player.PlayerCustomClickEvent")) {
 				return;
 			}
-			UniDialogService candidate = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
+			candidate = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
 			candidate.register();
 			dialogService = candidate;
 		} catch (Exception | LinkageError failure) {
+			if (candidate != null) {
+				try {
+					candidate.unregister();
+				} catch (Exception | LinkageError cleanup) {
+					if (cleanup != failure) failure.addSuppressed(cleanup);
+				}
+			}
 			debug("Failed to register UniDialogService, dialogs will not work");
 			debug(failure);
 		}

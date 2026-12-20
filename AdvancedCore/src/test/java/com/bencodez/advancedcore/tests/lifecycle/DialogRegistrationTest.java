@@ -37,6 +37,7 @@ class DialogRegistrationTest {
             var plugin = register(true);
             var service = dialogs.constructed().get(0);
             verify(service).register();
+            verify(service, never()).unregister();
             assertSame(service, plugin.getDialogService());
         }
     }
@@ -46,6 +47,7 @@ class DialogRegistrationTest {
                 doThrow(new NoClassDefFoundError("dialog API")).when(service).register())) {
             assertNull(register(true).getDialogService());
             verify(dialogs.constructed().get(0)).register();
+            verify(dialogs.constructed().get(0)).unregister();
         }
     }
 }
