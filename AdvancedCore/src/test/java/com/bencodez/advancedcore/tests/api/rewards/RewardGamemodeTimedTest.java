@@ -12,7 +12,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -30,6 +34,7 @@ import org.bukkit.metadata.MetadataValue;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import com.bencodez.advancedcore.AdvancedCoreConfigOptions;
@@ -45,8 +50,24 @@ import com.bencodez.advancedcore.api.misc.PlayerManager;
 import com.bencodez.advancedcore.listeners.AdvancedCoreLoginEvent;
 import com.bencodez.advancedcore.listeners.RewardEligibilityListener;
 
+@Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SAME_THREAD)
 class RewardGamemodeTimedTest {
     @TempDir File directory;
+
+    @Test void stalledOwnerCallbackFailsWithQueueDiagnosticsWithoutRunningIt() {
+        try (Fixture fixture = new Fixture()) {
+            CompletableFuture<Boolean> pending = new CompletableFuture<>();
+            fixture.callbacks.add(() -> pending.complete(true));
+            AssertionError failure = assertThrows(AssertionError.class,
+                    () -> fixture.await("held owner callback", pending, 20));
+            assertInstanceOf(TimeoutException.class, failure.getCause());
+            assertTrue(failure.getMessage().contains("held owner callback"));
+            assertTrue(failure.getMessage().contains("callbacks=1"));
+            assertFalse(pending.isDone());
+            fixture.drainQueuedWork();
+            assertTrue(fixture.await("released owner callback", pending));
+        }
+    }
 
     @Test void noDataNativeJoinAllowsAnEligibleRewardWithoutALoginEvent() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -137,7 +158,7 @@ class RewardGamemodeTimedTest {
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, requirements.get());
             assertEquals(1, placeholders.get());
-            assertTrue(reward.canGiveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture().join());
+            assertTrue(fixture.await("eligibility", reward.canGiveRewardAsync(fixture.user, new RewardOptions())));
             assertEquals(2, requirements.get(), "read-only eligibility uses the same worker contract");
         }
     }
@@ -180,7 +201,7 @@ class RewardGamemodeTimedTest {
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(List.of("prepare", "native", "storage"), order);
             order.clear();
-            assertTrue(reward.canGiveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture().join());
+            assertTrue(fixture.await("eligibility", reward.canGiveRewardAsync(fixture.user, new RewardOptions())));
             assertEquals(List.of("prepare", "native", "storage"), order);
         }
     }
@@ -383,7 +404,7 @@ class RewardGamemodeTimedTest {
             var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
-            assertTrue(reward.canGiveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture().join());
+            assertTrue(fixture.await("eligibility", reward.canGiveRewardAsync(fixture.user, new RewardOptions())));
             verify(fixture.player, times(2)).hasPermission("rewards.due");
         }
     }
@@ -405,9 +426,9 @@ class RewardGamemodeTimedTest {
             com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementPermission
                     .register(fixture.handler, fixture.plugin);
             Reward denied = fixture.permissionReward("rewards.denied");
-            assertFalse(denied.canGiveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture().join());
+            assertFalse(fixture.await("eligibility", denied.canGiveRewardAsync(fixture.user, new RewardOptions())));
             Reward negated = fixture.permissionReward("!rewards.denied");
-            assertTrue(negated.canGiveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture().join());
+            assertTrue(fixture.await("eligibility", negated.canGiveRewardAsync(fixture.user, new RewardOptions())));
             verify(fixture.player, times(2)).hasPermission("rewards.denied");
         }
     }
@@ -635,8 +656,8 @@ class RewardGamemodeTimedTest {
             Reward reward = fixture.reward("Due", true);
             RewardOptions options = new RewardOptions().setCheckTimed(false);
             options.setTimedQueueReplay(true);
-            var failure = assertThrows(java.util.concurrent.CompletionException.class,
-                    () -> reward.giveRewardAsync(fixture.user, options).toCompletableFuture().join());
+            CompletionException failure = assertThrows(CompletionException.class,
+                    () -> fixture.await("timed replay denial", reward.giveRewardAsync(fixture.user, options)));
             assertTrue(Reward.isPlayerEligibilityDeferred(failure),
                     "a later native denial must retain the timed queue's eligibility retry classification");
             assertEquals(0, fixture.prefix.get());
@@ -742,13 +763,11 @@ class RewardGamemodeTimedTest {
 
     private void fullHintBudgetScenario(boolean protectedTimedHints) throws Exception {
         try (Fixture fixture = new Fixture()) {
-            fixture.handler.getRewardEligibility().signalLogin(fixture.user, fixture.player)
-                    .toCompletableFuture().join();
+            fixture.await("full-budget login", fixture.handler.getRewardEligibility().signalLogin(fixture.user, fixture.player));
             for (int i = 0; i < RewardEligibility.MAX_PENDING_PLAYERS; i++) {
-                AdvancedCoreUser retained = mock(AdvancedCoreUser.class, withSettings().stubOnly());
-                when(retained.getUUID()).thenReturn("synthetic-retained-" + i);
+                // Keep the real 4,096-entry limit without thousands of Mockito proxies or storage lookups.
+                AdvancedCoreUser retained = new AdvancedCoreUser(fixture.plugin, new UUID(0, i + 1L), false, false);
                 if (protectedTimedHints) {
-                    when(retained.getPlugin()).thenReturn(fixture.plugin);
                     assertTrue(fixture.handler.getRewardEligibility().retainTimedRetry(retained));
                 } else EligibilityAccess.queued(fixture.handler.getRewardEligibility(), retained);
             }
@@ -757,7 +776,7 @@ class RewardGamemodeTimedTest {
             String id = UUID.randomUUID().toString();
             RewardOptions options = new RewardOptions().setCheckTimed(false).setGiveOffline(true);
             options.setAsyncReplayOccurrenceId(id);
-            reward.giveRewardAsync(fixture.user, options).toCompletableFuture().join();
+            fixture.await("offline delivery", reward.giveRewardAsync(fixture.user, options));
             fixture.drain();
             assertEquals(1, fixture.stored("OfflineRewards").size());
             assertTrue(fixture.stored("OfflineRewards").get(0).contains(id));
@@ -1360,7 +1379,13 @@ class RewardGamemodeTimedTest {
             user.setData(data);
             doReturn(player).when(user).getPlayer();
             doReturn(true).when(user).isOnline();
-            handler.getRewardEligibility().signalLogin(user, player).toCompletableFuture().join();
+            try {
+                await("fixture login", handler.getRewardEligibility().signalLogin(user, player));
+            } catch (RuntimeException | Error failure) {
+                // A failed constructor never reaches the caller's try-with-resources.
+                close();
+                throw failure;
+            }
             doAnswer(call -> {
                 call.getArgument(1, java.util.function.Consumer.class).accept(user);
                 return null;
@@ -1413,6 +1438,26 @@ class RewardGamemodeTimedTest {
             playerOwner.set(true);
             try { task.run(); } finally { playerOwner.set(previous); }
         }
+        // Some stages depend on callbacks held by this test thread. Never silently
+        // drain them here: each scenario controls the order of session changes.
+        <T> T await(String operation, CompletionStage<T> stage) {
+            return await(operation, stage, TimeUnit.SECONDS.toMillis(2));
+        }
+
+        <T> T await(String operation, CompletionStage<T> stage, long timeoutMillis) {
+            try {
+                return stage.toCompletableFuture().get(timeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                return fail("Timed out waiting for " + operation + " after " + timeoutMillis
+                        + " ms (callbacks=" + callbacks.size() + ", workers=" + workers.size() + ")", timeout);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return fail("Interrupted waiting for " + operation, interrupted);
+            } catch (ExecutionException failure) {
+                throw new CompletionException(failure.getCause());
+            }
+        }
+
         void drainQueuedWork() {
             for (int attempt = 0; attempt < 100 && (!workers.isEmpty() || !callbacks.isEmpty()); attempt++) {
                 Runnable worker = workers.poll();
