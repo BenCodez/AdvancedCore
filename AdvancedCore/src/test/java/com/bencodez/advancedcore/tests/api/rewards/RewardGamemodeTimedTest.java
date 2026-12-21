@@ -21,24 +21,37 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.Server;
+import org.bukkit.World;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.metadata.MetadataValue;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.ServicesManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedConstruction;
+
+import net.luckperms.api.LuckPerms;
+import net.luckperms.api.model.user.User;
+import net.milkbowl.vault.permission.Permission;
 
 import com.bencodez.advancedcore.AdvancedCoreConfigOptions;
 import com.bencodez.advancedcore.AdvancedCorePlugin;
+import com.bencodez.advancedcore.VaultHandler;
+import com.bencodez.advancedcore.api.javascript.JavascriptEngine;
+import com.bencodez.advancedcore.api.permissions.LuckPermsHandle;
 import com.bencodez.advancedcore.api.rewards.injected.RewardInject;
 import com.bencodez.advancedcore.api.user.AdvancedCoreUser;
 import com.bencodez.advancedcore.api.user.PersistedQueueReference;
@@ -49,6 +62,7 @@ import com.bencodez.advancedcore.api.user.usercache.UserDataManager;
 import com.bencodez.advancedcore.api.misc.PlayerManager;
 import com.bencodez.advancedcore.listeners.AdvancedCoreLoginEvent;
 import com.bencodez.advancedcore.listeners.RewardEligibilityListener;
+import com.bencodez.simpleapi.scheduler.BukkitScheduler;
 
 @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SAME_THREAD)
 class RewardGamemodeTimedTest {
@@ -77,7 +91,7 @@ class RewardGamemodeTimedTest {
             RewardEligibilityListener listener = new RewardEligibilityListener(fixture.plugin);
             fixture.onOwner(() -> listener.onNativeJoin(new org.bukkit.event.player.PlayerJoinEvent(fixture.player, "")));
             Reward reward = fixture.reward("Due", true);
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false)).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false)).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, fixture.prefix.get());
@@ -128,7 +142,7 @@ class RewardGamemodeTimedTest {
 
     @Test void customRequirementsAndPreprocessingStayOffThePlayerOwner() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -153,7 +167,7 @@ class RewardGamemodeTimedTest {
                 }
             });
             Reward reward = fixture.reward("Due", true);
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, requirements.get());
@@ -165,7 +179,7 @@ class RewardGamemodeTimedTest {
 
     @Test void nativeRequirementsReturnToTheWorkerBeforeTheNextCustomRequirement() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -173,7 +187,7 @@ class RewardGamemodeTimedTest {
                 finally { fixture.playerOwner.set(previous); }
                 return null;
             }).when(scheduler).runTaskAsynchronously(eq(fixture.plugin), any(Runnable.class));
-            var order = new ArrayList<String>();
+            ArrayList<String> order = new ArrayList<String>();
             fixture.handler.addInjectedRequirements(new com.bencodez.advancedcore.api.rewards.injectedrequirement.RequirementInject("NativePredicate") {
                 @Override public boolean requiresPlayerThread() { return true; }
                 @Override public void prepareAsyncRequest(Reward reward, ConfigurationSection data, RewardOptions options) {
@@ -196,7 +210,7 @@ class RewardGamemodeTimedTest {
                 }
             });
             Reward reward = fixture.reward("Due", true);
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(List.of("prepare", "native", "storage"), order);
@@ -208,14 +222,14 @@ class RewardGamemodeTimedTest {
 
     @Test void configuredJavascriptRequirementRunsOnTheWorker() throws Exception {
         try (Fixture fixture = new Fixture();
-                var engines = mockConstruction(com.bencodez.advancedcore.api.javascript.JavascriptEngine.class,
+                MockedConstruction<JavascriptEngine> engines = mockConstruction(JavascriptEngine.class,
                         withSettings().defaultAnswer(RETURNS_SELF), (engine, context) -> {
                             when(engine.getBooleanValue(anyString())).thenAnswer(call -> {
                                 assertFalse(fixture.playerOwner.get(), "configured scripts must not block the player owner");
                                 return true;
                             });
                         })) {
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -223,12 +237,12 @@ class RewardGamemodeTimedTest {
                 finally { fixture.playerOwner.set(previous); }
                 return null;
             }).when(scheduler).runTaskAsynchronously(eq(fixture.plugin), any(Runnable.class));
-            doReturn(mock(org.bukkit.OfflinePlayer.class)).when(fixture.user).getOfflinePlayer();
+            doReturn(mock(OfflinePlayer.class)).when(fixture.user).getOfflinePlayer();
             com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementJavascript.register(fixture.handler, fixture.plugin);
             com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementGameMode.register(fixture.handler, fixture.plugin);
             Reward reward = fixture.reward("Due", true);
             reward.getConfig().getConfigData().set("JavascriptExpression", "true");
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, engines.constructed().size());
@@ -263,7 +277,7 @@ class RewardGamemodeTimedTest {
             });
             Reward reward = fixture.reward("Due", false);
             reward.getConfig().getConfigData().set(path, List.of(configuredMode));
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, injected.get());
@@ -274,7 +288,7 @@ class RewardGamemodeTimedTest {
 
     @Test void configuredJavascriptRewardRunsOnTheWorker() throws Exception {
         try (Fixture fixture = new Fixture();
-                var engines = mockConstruction(com.bencodez.advancedcore.api.javascript.JavascriptEngine.class,
+                MockedConstruction<JavascriptEngine> engines = mockConstruction(JavascriptEngine.class,
                         withSettings().defaultAnswer(RETURNS_SELF), (engine, context) -> {
                             doAnswer(call -> {
                                 assertFalse(fixture.playerOwner.get(), "reward scripts must not block the player owner");
@@ -282,11 +296,11 @@ class RewardGamemodeTimedTest {
                             }).when(engine).execute(anyString());
                         })) {
             useWorkerContext(fixture);
-            doReturn(mock(org.bukkit.OfflinePlayer.class)).when(fixture.user).getOfflinePlayer();
+            doReturn(mock(OfflinePlayer.class)).when(fixture.user).getOfflinePlayer();
             com.bencodez.advancedcore.api.rewards.builtin.RewardJavascript.register(fixture.handler, fixture.plugin);
             Reward reward = fixture.reward("Due", true);
             reward.getConfig().getConfigData().set("Javascripts", new ArrayList<>(List.of("true")));
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, engines.constructed().size());
@@ -310,9 +324,9 @@ class RewardGamemodeTimedTest {
                 assertTrue(fixture.playerOwner.get());
                 return GameMode.SURVIVAL;
             });
-            var replaceOnHandoff = new java.util.concurrent.atomic.AtomicBoolean();
-            var replaced = new java.util.concurrent.atomic.AtomicBoolean();
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            AtomicBoolean replaceOnHandoff = new AtomicBoolean();
+            AtomicBoolean replaced = new AtomicBoolean();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 Runnable task = call.getArgument(1, Runnable.class);
                 boolean ownerHandoff = fixture.playerOwner.get();
@@ -335,7 +349,7 @@ class RewardGamemodeTimedTest {
                     assertFalse(fixture.playerOwner.get());
                     AdvancedCoreUser.PlayerEligibilityGuard guard = user.capturePlayerEligibilityGuard();
                     assertNotNull(guard);
-                    var check = guard.checkAsync();
+                    CompletionStage<Void> check = guard.checkAsync();
                     guardCheck.set(check);
                     return check.thenApply(ignored -> null);
                 }
@@ -343,17 +357,17 @@ class RewardGamemodeTimedTest {
                         ConfigurationSection data, HashMap<String, String> placeholders) { return null; }
             });
             Reward reward = fixture.reward("SessionBoundary", true);
-            var unchanged = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false));
+            CompletionStage<Void> unchanged = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false));
             fixture.drainQueuedWork();
             unchanged.toCompletableFuture().get(2, TimeUnit.SECONDS);
             assertNotNull(guardCheck.get());
             guardCheck.set(null);
             replaceOnHandoff.set(true);
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false));
+            CompletionStage<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false));
             fixture.drainQueuedWork();
             assertTrue(replaced.get(), "replace only after owner resolution and before the injection worker");
             assertNotNull(guardCheck.get(), "the real configured injection must execute");
-            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+            ExecutionException failure = assertThrows(ExecutionException.class,
                     () -> guardCheck.get().toCompletableFuture().get(2, TimeUnit.SECONDS));
             assertTrue(Reward.isPlayerEligibilityDeferred(failure));
             delivery.toCompletableFuture().get(2, TimeUnit.SECONDS);
@@ -376,7 +390,7 @@ class RewardGamemodeTimedTest {
             });
             Reward reward = fixture.reward("Due", false);
             reward.getConfig().getConfigData().set("AwaitedControl", true);
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(1, calls.get());
@@ -385,7 +399,7 @@ class RewardGamemodeTimedTest {
 
     @Test void builtInPermissionRequirementReadsOnlinePlayerOnOwnerForGiveAndEligibility() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -401,7 +415,7 @@ class RewardGamemodeTimedTest {
                     .register(fixture.handler, fixture.plugin);
             Reward reward = fixture.permissionReward("rewards.due");
 
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertTrue(fixture.await("eligibility", reward.canGiveRewardAsync(fixture.user, new RewardOptions())));
@@ -411,7 +425,7 @@ class RewardGamemodeTimedTest {
 
     @Test void builtInPermissionRequirementHonorsDeniedAndNegatedOnlinePermissionOnOwner() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -436,7 +450,7 @@ class RewardGamemodeTimedTest {
     @Test void onlineVaultGroupRunsOnOwnerForGiveAndEligibility() throws Exception {
         try (Fixture fixture = new Fixture()) {
             useWorkerContext(fixture);
-            var permissions = installVault(fixture);
+            Permission permissions = installVault(fixture);
             AtomicReference<Boolean> owner = new AtomicReference<>();
             when(permissions.getPrimaryGroup(fixture.player)).thenAnswer(call -> {
                 owner.set(fixture.playerOwner.get());
@@ -444,21 +458,21 @@ class RewardGamemodeTimedTest {
             });
             Reward reward = fixture.reward("Due", true);
             reward.getConfig().getConfigData().set("VaultGroup", "member");
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false)).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false)).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             assertEquals(Boolean.TRUE, owner.get());
             assertTrue(reward.canGiveRewardAsync(fixture.user, new RewardOptions().setGiveOffline(false)).toCompletableFuture().get(2, TimeUnit.SECONDS));
             verify(permissions, times(2)).getPrimaryGroup(fixture.player);
-            verify(permissions, never()).getPrimaryGroup(isNull(), any(org.bukkit.OfflinePlayer.class));
+            verify(permissions, never()).getPrimaryGroup(isNull(), any(OfflinePlayer.class));
         }
     }
 
     @Test void giveOfflineVaultGroupStaysOnWorkerEvenWithAConnectedPlayer() throws Exception {
         try (Fixture fixture = new Fixture()) {
             useWorkerContext(fixture);
-            var permissions = installVault(fixture);
-            var offline = mock(org.bukkit.OfflinePlayer.class);
+            Permission permissions = installVault(fixture);
+            OfflinePlayer offline = mock(OfflinePlayer.class);
             doReturn(offline).when(fixture.user).getOfflinePlayer();
             AtomicReference<Boolean> owner = new AtomicReference<>();
             when(permissions.getPrimaryGroup(null, offline)).thenAnswer(call -> {
@@ -477,16 +491,16 @@ class RewardGamemodeTimedTest {
     @Test void offlinePermissionProviderStaysOnWorkerAndPreservesNegation() throws Exception {
         try (Fixture fixture = new Fixture()) {
             useWorkerContext(fixture);
-            var permissions = installVault(fixture);
+            Permission permissions = installVault(fixture);
             when(fixture.plugin.getOptions().isUseVaultPermissions()).thenReturn(true);
             when(permissions.isEnabled()).thenReturn(true);
             doReturn(null).when(fixture.user).getPlayer();
             doReturn(false).when(fixture.user).isOnline();
             fixture.bukkit.when(() -> Bukkit.getPlayer(fixture.id)).thenReturn(null);
-            var world = mock(org.bukkit.World.class);
+            World world = mock(World.class);
             when(world.getName()).thenReturn("synthetic-world");
             fixture.bukkit.when(Bukkit::getWorlds).thenReturn(List.of(world));
-            var offline = mock(org.bukkit.OfflinePlayer.class);
+            OfflinePlayer offline = mock(OfflinePlayer.class);
             fixture.bukkit.when(() -> Bukkit.getOfflinePlayer(fixture.id)).thenReturn(offline);
             AtomicReference<Boolean> owner = new AtomicReference<>();
             when(permissions.playerHas(eq("synthetic-world"), eq(offline), anyString())).thenAnswer(call -> {
@@ -503,19 +517,19 @@ class RewardGamemodeTimedTest {
 
     @Test void offlinePermissionLookupDoesNotReenterNativePlayerAfterReconnect() throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var api = mock(net.luckperms.api.LuckPerms.class, RETURNS_DEEP_STUBS);
-            var stored = mock(net.luckperms.api.model.user.User.class, RETURNS_DEEP_STUBS);
+            LuckPerms api = mock(LuckPerms.class, RETURNS_DEEP_STUBS);
+            User stored = mock(User.class, RETURNS_DEEP_STUBS);
             when(api.getUserManager().getUser(fixture.id)).thenReturn(stored);
             when(stored.getCachedData().getPermissionData(api.getContextManager().getStaticQueryOptions())
                     .checkPermission("rewards.offline")).thenReturn(net.luckperms.api.util.Tristate.TRUE);
-            var services = mock(org.bukkit.plugin.ServicesManager.class);
+            ServicesManager services = mock(ServicesManager.class);
             @SuppressWarnings("unchecked")
-            org.bukkit.plugin.RegisteredServiceProvider<net.luckperms.api.LuckPerms> registration =
+            org.bukkit.plugin.RegisteredServiceProvider<LuckPerms> registration =
                     mock(org.bukkit.plugin.RegisteredServiceProvider.class);
             when(registration.getProvider()).thenReturn(api);
-            when(services.getRegistration(net.luckperms.api.LuckPerms.class)).thenReturn(registration);
+            when(services.getRegistration(LuckPerms.class)).thenReturn(registration);
             fixture.bukkit.when(Bukkit::getServicesManager).thenReturn(services);
-            var hook = new com.bencodez.advancedcore.api.permissions.LuckPermsHandle();
+            LuckPermsHandle hook = new LuckPermsHandle();
             hook.load(fixture.plugin);
             when(fixture.plugin.getLuckPermsHandle()).thenReturn(hook);
             doReturn(null).when(fixture.user).getPlayer();
@@ -524,7 +538,7 @@ class RewardGamemodeTimedTest {
             fixture.bukkit.when(Bukkit::getWorlds).thenReturn(List.of());
             when(fixture.player.hasPermission("rewards.offline")).thenReturn(true);
             AtomicInteger dispatches = new AtomicInteger();
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 if (dispatches.incrementAndGet() == 2) reconnected.set(fixture.player);
                 boolean previous = fixture.playerOwner.get();
@@ -545,15 +559,15 @@ class RewardGamemodeTimedTest {
 
     @Test void synchronousOfflinePermissionRetainsItsPrimaryThreadGuard() {
         try (Fixture fixture = new Fixture()) {
-            var api = mock(net.luckperms.api.LuckPerms.class, RETURNS_DEEP_STUBS);
-            var services = mock(org.bukkit.plugin.ServicesManager.class);
+            LuckPerms api = mock(LuckPerms.class, RETURNS_DEEP_STUBS);
+            ServicesManager services = mock(ServicesManager.class);
             @SuppressWarnings("unchecked")
-            org.bukkit.plugin.RegisteredServiceProvider<net.luckperms.api.LuckPerms> registration =
+            org.bukkit.plugin.RegisteredServiceProvider<LuckPerms> registration =
                     mock(org.bukkit.plugin.RegisteredServiceProvider.class);
             when(registration.getProvider()).thenReturn(api);
-            when(services.getRegistration(net.luckperms.api.LuckPerms.class)).thenReturn(registration);
+            when(services.getRegistration(LuckPerms.class)).thenReturn(registration);
             fixture.bukkit.when(Bukkit::getServicesManager).thenReturn(services);
-            var hook = new com.bencodez.advancedcore.api.permissions.LuckPermsHandle();
+            LuckPermsHandle hook = new LuckPermsHandle();
             hook.load(fixture.plugin);
             when(fixture.plugin.getLuckPermsHandle()).thenReturn(hook);
             fixture.bukkit.when(() -> Bukkit.getPlayer(fixture.id)).thenReturn(null);
@@ -569,11 +583,11 @@ class RewardGamemodeTimedTest {
     @Test void giveOfflineVaultGroupDoesNotDependOnRetiringPlayerScheduler() throws Exception {
         try (Fixture fixture = new Fixture()) {
             useWorkerContext(fixture);
-            var permissions = installVault(fixture);
-            var offline = mock(org.bukkit.OfflinePlayer.class);
+            Permission permissions = installVault(fixture);
+            OfflinePlayer offline = mock(OfflinePlayer.class);
             doReturn(offline).when(fixture.user).getOfflinePlayer();
             when(permissions.getPrimaryGroup(null, offline)).thenReturn("member");
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             // SimpleAPI omits the entity callback after the captured session retires.
             doAnswer(call -> null).when(scheduler).executeOrScheduleSync(eq(fixture.plugin), any(Runnable.class), any(Player.class));
             Reward reward = fixture.reward("Due", false);
@@ -612,7 +626,7 @@ class RewardGamemodeTimedTest {
     }
 
     private static void useWorkerContext(Fixture fixture) {
-        var scheduler = fixture.plugin.getBukkitScheduler();
+        BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
         doAnswer(call -> {
             boolean previous = fixture.playerOwner.get();
             fixture.playerOwner.set(false);
@@ -623,21 +637,21 @@ class RewardGamemodeTimedTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static net.milkbowl.vault.permission.Permission installVault(Fixture fixture) {
-        var permissions = mock(net.milkbowl.vault.permission.Permission.class);
+    private static Permission installVault(Fixture fixture) {
+        Permission permissions = mock(Permission.class);
         when(permissions.getGroups()).thenReturn(new String[] { "member" });
-        var server = mock(org.bukkit.Server.class, RETURNS_DEEP_STUBS);
+        Server server = mock(Server.class, RETURNS_DEEP_STUBS);
         when(fixture.plugin.getServer()).thenReturn(server);
         when(server.getPluginManager().getPlugin("Vault")).thenReturn(mock(org.bukkit.plugin.Plugin.class));
-        org.bukkit.plugin.RegisteredServiceProvider<net.milkbowl.vault.permission.Permission> registration =
+        org.bukkit.plugin.RegisteredServiceProvider<Permission> registration =
                 mock(org.bukkit.plugin.RegisteredServiceProvider.class);
         when(registration.getProvider()).thenReturn(permissions);
-        when(server.getServicesManager().getRegistration(net.milkbowl.vault.permission.Permission.class)).thenReturn(registration);
+        when(server.getServicesManager().getRegistration(Permission.class)).thenReturn(registration);
         when(fixture.plugin.isLoadVault()).thenReturn(true);
-        var scheduler = fixture.plugin.getBukkitScheduler();
+        BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
         doAnswer(call -> { fixture.onOwner(call.getArgument(1)); return null; })
                 .when(scheduler).runTaskLater(eq(fixture.plugin), any(Runnable.class), eq(5L));
-        var vault = new com.bencodez.advancedcore.VaultHandler();
+        VaultHandler vault = new VaultHandler();
         when(fixture.plugin.getVaultHandler()).thenReturn(vault);
         vault.loadVault(fixture.plugin);
         return permissions;
@@ -674,10 +688,10 @@ class RewardGamemodeTimedTest {
 
     private void worldRequirementsPrepareFilesOnTheWorkerAndReadTheWorldOnTheOwner(String path) throws Exception {
         try (Fixture fixture = new Fixture()) {
-            var config = fixture.plugin.getOptions();
+            AdvancedCoreConfigOptions config = fixture.plugin.getOptions();
             when(config.getDefaultRewardWorlds()).thenReturn(new ArrayList<>());
             when(config.getDefaultRewardBlackListedWorlds()).thenReturn(new ArrayList<>());
-            var scheduler = fixture.plugin.getBukkitScheduler();
+            BukkitScheduler scheduler = fixture.plugin.getBukkitScheduler();
             doAnswer(call -> {
                 boolean previous = fixture.playerOwner.get();
                 fixture.playerOwner.set(false);
@@ -685,7 +699,7 @@ class RewardGamemodeTimedTest {
                 finally { fixture.playerOwner.set(previous); }
                 return null;
             }).when(scheduler).runTaskAsynchronously(eq(fixture.plugin), any(Runnable.class));
-            org.bukkit.World world = mock(org.bukkit.World.class);
+            World world = mock(World.class);
             when(world.getName()).thenReturn("synthetic-world");
             when(fixture.player.getWorld()).thenAnswer(call -> {
                 assertTrue(fixture.playerOwner.get());
@@ -700,7 +714,7 @@ class RewardGamemodeTimedTest {
                 assertFalse(fixture.playerOwner.get(), "every generated-file preparation belongs on the worker");
                 return null;
             }).when(reward).checkRewardFile();
-            var delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
+            CompletableFuture<Void> delivery = reward.giveRewardAsync(fixture.user, new RewardOptions()).toCompletableFuture();
             fixture.drain();
             delivery.get(2, TimeUnit.SECONDS);
             verify(reward).checkRewardFile();
@@ -1003,9 +1017,9 @@ class RewardGamemodeTimedTest {
                 fixture.onOwner(() -> listener.onQuit(new PlayerQuitEvent(fixture.player, "")));
                 current.set(replacement);
             };
-            java.util.concurrent.atomic.AtomicBoolean quitFromProbe = new java.util.concurrent.atomic.AtomicBoolean();
+            AtomicBoolean quitFromProbe = new AtomicBoolean();
             if (quitDuringProbe) {
-                java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+                AtomicBoolean armed = new AtomicBoolean(true);
                 doAnswer(call -> {
                     boolean claimed = (boolean) call.callRealMethod();
                     if (armed.compareAndSet(true, false)) {
@@ -1278,15 +1292,15 @@ class RewardGamemodeTimedTest {
         final HashMap<String, ArrayList<MetadataValue>> nativeMetadata = installPlayerMetadata(player);
         final UUID id = UUID.randomUUID();
         final AtomicReference<GameMode> mode = new AtomicReference<>(GameMode.SURVIVAL);
-        final java.util.concurrent.atomic.AtomicBoolean failNative = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean failNative = new AtomicBoolean();
         final AtomicInteger prefix = new AtomicInteger(), futurePrefix = new AtomicInteger(),
                 offlinePrefix = new AtomicInteger(), attempts = new AtomicInteger();
         final BlockingQueue<Runnable> callbacks = new LinkedBlockingQueue<>();
         final BlockingQueue<Runnable> workers = new LinkedBlockingQueue<>();
-        final java.util.concurrent.atomic.AtomicBoolean queueWorkers = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean queueWorkers = new AtomicBoolean();
         final ThreadLocal<Boolean> playerOwner = ThreadLocal.withInitial(() -> false);
         final List<Long> scheduledMillis = new ArrayList<>();
-        final java.util.concurrent.atomic.AtomicBoolean holdReplayCompletion = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean holdReplayCompletion = new AtomicBoolean();
         final java.util.concurrent.CompletableFuture<Void> heldReplayCompletion = new java.util.concurrent.CompletableFuture<>();
         final AtomicReference<Throwable> capturedReplayFailure = new AtomicReference<>();
         final AtomicReference<Runnable> fallbackSweep = new AtomicReference<>();
@@ -1319,7 +1333,7 @@ class RewardGamemodeTimedTest {
                     .when(data).setStringList(anyString(), any());
             doAnswer(call -> { persisted.put(call.getArgument(0), new ArrayList<>(call.getArgument(1))); return null; })
                     .when(data).setStringList(anyString(), any(), eq(false));
-            var scheduler = mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
+            BukkitScheduler scheduler = mock(BukkitScheduler.class);
             when(plugin.getBukkitScheduler()).thenReturn(scheduler);
             doAnswer(call -> { call.getArgument(1, Runnable.class).run(); return null; })
                     .when(scheduler).executeOrScheduleSync(eq(plugin), any(Runnable.class));
@@ -1361,7 +1375,7 @@ class RewardGamemodeTimedTest {
                 @Override public ScheduledExecutorService getDelayedTimer() { return delayed; }
                 @Override public java.util.concurrent.CompletionStage<Void> givePersistedQueueRewardAsync(
                         AdvancedCoreUser target, PersistedQueueReference reference, RewardOptions options) {
-                    var actual = super.givePersistedQueueRewardAsync(target, reference, options);
+                    CompletionStage<Void> actual = super.givePersistedQueueRewardAsync(target, reference, options);
                     if (!holdReplayCompletion.get()) return actual;
                     actual.whenComplete((ignored, failure) -> capturedReplayFailure.set(failure));
                     return heldReplayCompletion;
