@@ -395,7 +395,7 @@ public class FullInventoryHandler {
 				// A method reference links ReservedOverflow even for an empty map.
 				// After plugin disable the loader may already have closed its JAR.
 				if (failure == null) {
-					for (var entry : reservations.entrySet()) {
+					for (Entry<String, ReservedOverflow> entry : reservations.entrySet()) {
 						promoteReservedOverflowLocked(entry.getKey(), entry.getValue());
 					}
 				}

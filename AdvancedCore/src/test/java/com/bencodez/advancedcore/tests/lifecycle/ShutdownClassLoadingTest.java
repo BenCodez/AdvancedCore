@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedConstruction;
 
 import com.bencodez.advancedcore.AdvancedCorePlugin;
 import com.bencodez.advancedcore.api.item.FullInventoryHandler;
@@ -29,19 +30,19 @@ import com.bencodez.simpleapi.scheduler.BukkitScheduler;
 class ShutdownClassLoadingTest {
     @Test
     void inventoryPublicationCanFinishAfterPluginJarCloses() throws Exception {
-        var plugin = mock(AdvancedCorePlugin.class);
-        var data = mock(ServerData.class);
+        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        ServerData data = mock(ServerData.class);
         when(plugin.getServerDataFile()).thenReturn(data);
         when(data.getData()).thenReturn(new YamlConfiguration());
         when(data.mutateFinalData(any())).thenReturn(CompletableFuture.completedFuture(null));
 
         // Only the handler and its own nested types belong to this throwaway loader.
         // Closing it must prevent a fallback to already-loaded copies in Surefire.
-        var work = new ArrayDeque<Runnable>();
+        ArrayDeque<Runnable> work = new ArrayDeque<>();
         CompletionStage<?> publication;
-        try (var loader = new HandlerLoader(FullInventoryHandler.class)) {
-            var type = loader.loadClass(FullInventoryHandler.class.getName());
-            var handler = type.getConstructor(AdvancedCorePlugin.class).newInstance(plugin);
+        try (HandlerLoader loader = new HandlerLoader(FullInventoryHandler.class)) {
+            Class<?> type = loader.loadClass(FullInventoryHandler.class.getName());
+            Object handler = type.getConstructor(AdvancedCorePlugin.class).newInstance(plugin);
             publication = (CompletionStage<?>) type.getMethod("shutdownAsync", Executor.class)
                     .invoke(handler, (Executor) work::add);
             assertFalse(publication.toCompletableFuture().isDone());
@@ -53,13 +54,13 @@ class ShutdownClassLoadingTest {
 
     @Test
     void firstDirectoryForceCanRunAfterPluginJarCloses(@TempDir Path directory) throws Exception {
-        var plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
         when(plugin.getDataFolder()).thenReturn(directory.toFile());
         Object owner;
         java.lang.reflect.Method force;
-        try (var scheduler = mockConstruction(BukkitScheduler.class);
-                var loader = new HandlerLoader(ServerData.class, DurableFiles.class)) {
-            var type = loader.loadClass(ServerData.class.getName());
+        try (MockedConstruction<BukkitScheduler> scheduler = mockConstruction(BukkitScheduler.class);
+                HandlerLoader loader = new HandlerLoader(ServerData.class, DurableFiles.class)) {
+            Class<?> type = loader.loadClass(ServerData.class.getName());
             owner = type.getConstructor(AdvancedCorePlugin.class).newInstance(plugin);
             force = type.getDeclaredMethod("forceDirectory", Path.class);
             force.setAccessible(true);
@@ -82,7 +83,7 @@ class ShutdownClassLoadingTest {
         @Override protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             for (String owner : owners) {
                 if (name.equals(owner) || name.startsWith(owner + "$")) {
-                    var type = findLoadedClass(name);
+                    Class<?> type = findLoadedClass(name);
                     if (type == null) type = findClass(name);
                     if (resolve) resolveClass(type);
                     return type;
