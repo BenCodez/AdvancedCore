@@ -1550,16 +1550,44 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		ValueRequest.initializeInputMethodChanger(
 				"&7Input method not working? [Text=\"&e[Change Input Method]\",hover=\"&eClick to change your input method\",command=\"/av inputmethod\"]");
 
-		try {
-			dialogService = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
-			dialogService.register();
-		} catch (Exception e) {
-			debug("Failed to register UniDialogService, dialogs will not work");
-			debug(e);
-		}
+		registerDialogs(AdvancedCorePlugin.class.getClassLoader());
 		getRewardHandler().checkSubRewards();
 		getRewardHandler().checkDirectlyDefinedRewardFiles();
 		getRewardHandler().getRewardEligibility().bootstrapOnlinePlayers();
+	}
+
+	private void registerDialogs(ClassLoader loader) {
+		dialogService = null;
+		UniDialogService candidate = null;
+		try {
+			// Older SimpleAPI builds can register an incompatible listener without throwing.
+			if (!hasDialogEvent(loader, "io.papermc.paper.event.player.PlayerCustomClickEvent")
+					&& !hasDialogEvent(loader, "org.bukkit.event.player.PlayerCustomClickEvent")) {
+				return;
+			}
+			candidate = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
+			candidate.register();
+			dialogService = candidate;
+		} catch (Exception | LinkageError failure) {
+			if (candidate != null) {
+				try {
+					candidate.unregister();
+				} catch (Exception | LinkageError cleanup) {
+					if (cleanup != failure) failure.addSuppressed(cleanup);
+				}
+			}
+			debug("Failed to register UniDialogService, dialogs will not work");
+			debug(failure);
+		}
+	}
+
+	private static boolean hasDialogEvent(ClassLoader loader, String name) {
+		try {
+			loader.loadClass(name);
+			return true;
+		} catch (ClassNotFoundException | LinkageError unavailable) {
+			return false;
+		}
 	}
 
 	/**
