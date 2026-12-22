@@ -734,12 +734,12 @@ public class UserDataManager {
 			try { throw new Exception("caching here: " + uuid.toString()); }
 			catch (Exception e) { e.printStackTrace(); }
 		}
-		if (userDataCache.containsKey(uuid)) {
-			UserDataCache data = userDataCache.get(uuid);
+		UserDataCache data = userDataCache.get(uuid);
+		if (data != null) {
 			refresh.flushNotification = data.clearChangesForRefresh();
 			refresh.changed = data.refreshInternal(false);
 		} else {
-			UserDataCache data = new UserDataCache(this, uuid);
+			data = new UserDataCache(this, uuid);
 			refresh.changed = data.refreshInternal(false);
 			if (data.hasCache()) userDataCache.put(uuid, data);
 		}
@@ -1361,7 +1361,10 @@ public class UserDataManager {
 		return userDataCache.get(uuid);
 	}
 	public boolean isBoolean(String str) { return booleanColumns.contains(str); }
-	public boolean isCached(UUID uuid) { return userDataCache.containsKey(uuid) && userDataCache.get(uuid).hasCache(); }
+	public boolean isCached(UUID uuid) {
+		UserDataCache cache = userDataCache.get(uuid);
+		return cache != null && cache.hasCache();
+	}
 	public boolean isInt(String str) { return intColumns.contains(str); }
 	public boolean mustDeferSharedStorageAccess() {
 		return hasSharedSqlBackend() && isPlatformOwnedThread();
