@@ -95,6 +95,7 @@ class SharedUserStorageReloadSafetyTest {
         setPrivateField(plugin, "userManager", users);
         UserDataManager manager = mock(UserDataManager.class);
         when(manager.hasSharedRuntime()).thenReturn(true);
+        when(manager.flushRetainedSharedRuntimeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         when(users.getDataManager()).thenReturn(manager);
         when(plugin.getLoadedUserManager()).thenReturn(users);
         var scheduler = mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
@@ -1168,6 +1169,23 @@ class SharedUserStorageReloadSafetyTest {
                 shutdown.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
                 assertFalse(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted());
                 assertTrue(fixture.runtime.backend().isOpen());
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
+    void disableWithALiveTicketSavesItsManagerWithoutAnyReload() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            try {
+                fixture.reload.plugin.onDisable();
+                assertFalse(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted());
+                verify(fixture.manager).flushRetainedSharedRuntimeAsync();
+                fixture.manager.flushRetainedSharedRuntimeAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertSame(fixture.owner, ticket.withOwner(owner -> owner));
+                assertTrue(fixture.runtime.backend().isOpen());
+                verify(fixture.owner.mysql(), never()).close();
             } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
         }
     }
@@ -2401,7 +2419,8 @@ class SharedUserStorageReloadSafetyTest {
         var originalTimer = manager.getTimer();
         var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
         AtomicReference<Runnable> closeWriter = new AtomicReference<>();
-        doAnswer(call -> { closeWriter.set(call.getArgument(0)); return null; }).when(timer).execute(any());
+        // The final save queued by disable follows the close captured here.
+        doAnswer(call -> { closeWriter.compareAndSet(null, call.getArgument(0)); return null; }).when(timer).execute(any());
         Field timerField = UserDataManager.class.getDeclaredField("timer");
         timerField.setAccessible(true); timerField.set(manager, timer);
         originalTimer.shutdownNow();
@@ -2505,6 +2524,239 @@ class SharedUserStorageReloadSafetyTest {
         assertFalse(existing.isAlive()); assertFalse(preparation.isAlive());
         assertNull(failure.get());
         operation.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void incompleteDisableSavesAcceptedChangesWithoutClosingRetainedOwners() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        UserDataManager manager = new UserDataManager(fixture.plugin);
+        when(fixture.plugin.getLoadedUserManager().getDataManager()).thenReturn(manager);
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        when(backend.storageType()).thenReturn(UserStorage.SQLITE);
+        UUID user = UUID.randomUUID();
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of(user));
+        CountDownLatch saved = new CountDownLatch(1);
+        AtomicReference<Thread> saver = new AtomicReference<>();
+        doAnswer(call -> { saver.set(Thread.currentThread()); saved.countDown(); return null; })
+                .when(cache).flush(eq(user), any(), any());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        manager.bindSharedRuntime(runtime);
+        CountDownLatch preparing = new CountDownLatch(1), release = new CountDownLatch(1);
+        when(fixture.plugin.getOptions().getStorageType()).thenAnswer(call -> {
+            preparing.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        });
+        fixture.plugin.beginSharedUserStorageReload(true);
+        fixture.main.getFirst().run();
+        Thread preparation = new Thread(fixture.async.getFirst(), "preparation-during-disable");
+        try {
+            preparation.start(); assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            fixture.plugin.onDisable();
+            assertTrue(saved.await(5, TimeUnit.SECONDS), "accepted changes must be saved while the reload is still running");
+            org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), saver.get());
+            verify(backend, never()).close();
+            assertThrows(IllegalStateException.class, () -> runtime.withStorageReadAdmission(() -> "fresh"));
+        } finally { release.countDown(); preparation.join(5000); manager.getTimer().shutdownNow(); }
+    }
+
+    @Test
+    void retainedManagerRejectsFreshMaintenanceButNotNestedMaintenance() throws Exception {
+        UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class));
+        var runs = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            manager.runStorageMaintenance(() -> {
+                manager.retainSharedRuntimeForIncompleteShutdown();
+                manager.runStorageMaintenance(runs::incrementAndGet);
+            });
+            assertEquals(1, runs.get());
+            assertThrows(IllegalStateException.class, () -> manager.runStorageMaintenance(runs::incrementAndGet));
+            assertEquals(1, runs.get());
+        } finally { manager.getTimer().shutdownNow(); }
+    }
+
+    @Test
+    void lostStorageReservationJoinsTheRunningConfigRootInsteadOfReplacingIt() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        var serverData = fixture.plugin.getServerDataFile();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            if (calls.incrementAndGet() == 1) { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); }
+            throw new IllegalStateException("config exits without finalization");
+        }).when(serverData).reloadData();
+        Thread caller = new Thread(() -> fixture.plugin.beginSharedUserStorageReload(false), "running-config-root");
+        try {
+            caller.start(); assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Object root = getPrivateField(fixture.plugin, "configReloadAttempt");
+            fixture.plugin.beginSharedUserStorageReload(true);
+            Object storage = getPrivateField(fixture.plugin, "userStorageReloadAttempt");
+            // Stand in for the attempt closing admission between selection and reservation.
+            Field stopping = storage.getClass().getDeclaredField("stopping");
+            stopping.setAccessible(true); stopping.setBoolean(storage, true);
+            var joined = fixture.plugin.beginSharedUserStorageReload(false);
+            assertRequestFailed(joined.result());
+            joined.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertSame(root, getPrivateField(fixture.plugin, "configReloadAttempt"),
+                    "a running config root must stay visible to disable");
+        } finally { release.countDown(); caller.join(5000); }
+        assertFalse(caller.isAlive());
+    }
+
+    @Test
+    void rejectedConfigObserversNeverRunOnTheRejectingThread() throws Exception {
+        Method deliver = AdvancedCorePlugin.class.getDeclaredMethod("deliverConfigReload",
+                CompletableFuture.class, Throwable.class, boolean.class);
+        deliver.setAccessible(true);
+        var result = new CompletableFuture<Void>();
+        CountDownLatch observed = new CountDownLatch(1);
+        AtomicReference<Thread> resultThread = new AtomicReference<>();
+        result.whenComplete((value, failure) -> { resultThread.set(Thread.currentThread()); observed.countDown(); });
+        deliver.invoke(null, result, new IllegalStateException("closed"), true);
+        assertTrue(observed.await(5, TimeUnit.SECONDS));
+        org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), resultThread.get());
+        assertTrue(result.isCompletedExceptionally());
+    }
+
+    @Test
+    void joinedConfigRetirementFollowsItsCallbackLeavingCustody() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        fixture.plugin.beginSharedUserStorageReload(true);
+        Object attempt = getPrivateField(fixture.plugin, "userStorageReloadAttempt");
+        Method reserve = attempt.getClass().getDeclaredMethod("reserve", Runnable.class, Runnable.class, Runnable.class);
+        reserve.setAccessible(true);
+        Field field = attempt.getClass().getDeclaredField("callbacks");
+        field.setAccessible(true);
+        var callbacks = (java.util.Collection<?>) field.get(attempt);
+        AtomicReference<Object> callback = new AtomicReference<>();
+        var order = new ArrayList<String>();
+        callback.set(reserve.invoke(attempt, (Runnable) () -> order.add("work " + callbacks.contains(callback.get())),
+                (Runnable) () -> {}, (Runnable) () -> order.add("retired " + callbacks.contains(callback.get()))));
+        ((Runnable) callback.get()).run();
+        assertEquals(List.of("work true", "retired false"), order);
+        callback.set(reserve.invoke(attempt, (Runnable) () -> {},
+                (Runnable) () -> order.add("abandoned " + callbacks.contains(callback.get())),
+                (Runnable) () -> order.add("rejected " + callbacks.contains(callback.get()))));
+        fixture.plugin.onDisable();
+        assertEquals(List.of("work true", "retired false", "abandoned true", "rejected false"), order);
+    }
+
+    @Test
+    void incompleteDisableSavesItemsAndPermissionsAfterTheReloadFinishes() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        var inventory = mock(com.bencodez.advancedcore.api.item.FullInventoryHandler.class);
+        Field permissionField = AdvancedCorePlugin.class.getDeclaredField("permissionHandler");
+        var permissions = (com.bencodez.advancedcore.api.permissions.PermissionHandler) mock(permissionField.getType());
+        doReturn(inventory).when(fixture.plugin).getFullInventoryHandler();
+        doReturn(permissions).when(fixture.plugin).getPermissionHandler();
+        doNothing().when(fixture.plugin).debug(any(Throwable.class));
+        CountDownLatch fenced = new CountDownLatch(2), saved = new CountDownLatch(2);
+        var saver = new AtomicReference<Thread>();
+        org.mockito.stubbing.Answer<CompletionStage<Void>> save = call -> {
+            fenced.countDown();
+            call.getArgument(0, java.util.concurrent.Executor.class).execute(() -> {
+                saver.set(Thread.currentThread()); saved.countDown();
+            });
+            // One failed save must not prevent the other.
+            return CompletableFuture.failedFuture(new IllegalStateException("save outcome"));
+        };
+        // Keep the shared worker open until both submissions have run.
+        org.mockito.stubbing.Answer<CompletionStage<Void>> settled = call -> {
+            fenced.countDown();
+            var done = new CompletableFuture<Void>();
+            call.getArgument(0, java.util.concurrent.Executor.class).execute(() -> {
+                saver.set(Thread.currentThread()); saved.countDown(); done.complete(null);
+            });
+            return done;
+        };
+        when(inventory.prepareShutdownAsync(any())).thenAnswer(save);
+        when(permissions.shutDownAsync(any())).thenAnswer(settled);
+        CountDownLatch preparing = new CountDownLatch(1), release = new CountDownLatch(1);
+        when(fixture.plugin.getOptions().getStorageType()).thenAnswer(call -> {
+            preparing.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        });
+        fixture.plugin.beginSharedUserStorageReload(true);
+        fixture.main.getFirst().run();
+        Thread preparation = new Thread(fixture.async.getFirst(), "preparation-before-final-files");
+        try {
+            preparation.start(); assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            fixture.plugin.onDisable();
+            assertEquals(0, fenced.getCount(), "delivery and expiry must stop at disable");
+            assertFalse(saved.await(200, TimeUnit.MILLISECONDS), "server data must not be saved during a reload");
+            release.countDown();
+            assertTrue(saved.await(5, TimeUnit.SECONDS), "both files must be saved after the reload finishes");
+            org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), saver.get());
+            org.junit.jupiter.api.Assertions.assertNotSame(preparation, saver.get());
+        } finally { release.countDown(); preparation.join(5000); }
+    }
+
+    @Test
+    void incompleteDisableStopsBackgroundWorkWithoutBlockingTheServerThread() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        doNothing().when(fixture.plugin).debug(any(Throwable.class));
+        var checker = mock(com.bencodez.advancedcore.api.time.TimeChecker.class);
+        var checkerTimer = mock(java.util.concurrent.ScheduledExecutorService.class);
+        when(checker.getTimer()).thenReturn(checkerTimer);
+        // One failing owner must not leave the others running.
+        doThrow(new IllegalStateException("queued update")).when(checker).cancelQueuedUpdate();
+        doReturn(checker).when(fixture.plugin).getTimeChecker();
+        var login = mock(java.util.concurrent.ScheduledExecutorService.class);
+        doReturn(login).when(fixture.plugin).getLoginTimer();
+        var rewards = fixture.plugin.getRewardHandler();
+        CountDownLatch retiring = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicReference<Thread> retirer = new AtomicReference<>();
+        doAnswer(call -> {
+            retirer.set(Thread.currentThread()); retiring.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        }).when(rewards).shutdown();
+        CountDownLatch preparing = new CountDownLatch(1);
+        when(fixture.plugin.getOptions().getStorageType()).thenAnswer(call -> {
+            preparing.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        });
+        fixture.plugin.beginSharedUserStorageReload(true);
+        fixture.main.getFirst().run();
+        Thread preparation = new Thread(fixture.async.getFirst(), "preparation-before-producer-retirement");
+        try {
+            preparation.start(); assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            fixture.plugin.onDisable();
+            verify(checker).beginShutdown();
+            verify(checker).cancelActiveTransitionsAndClosePersistence();
+            verify(rewards).beginShutdown();
+            verify(login).shutdown();
+            assertTrue(retiring.await(5, TimeUnit.SECONDS));
+            org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), retirer.get());
+            assertTrue(retirer.get().isDaemon());
+        } finally { release.countDown(); preparation.join(5000); }
+    }
+
+    @Test
+    void dispatchFailureAfterAnInlineWriterIsReported() {
+        assertInlineDispatchFailure(null);
+    }
+
+    @Test
+    void writerFailureStaysPrimaryWhenItsDispatcherAlsoThrows() {
+        assertInlineDispatchFailure(new IllegalStateException("writer failed"));
+    }
+
+    private void assertInlineDispatchFailure(RuntimeException writerFailure) {
+        UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class));
+        SqlUserBackend current = mock(SqlUserBackend.class), replacement = mock(SqlUserBackend.class);
+        when(current.isOpen()).thenReturn(true);
+        when(replacement.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        if (writerFailure != null) org.mockito.Mockito.doThrow(writerFailure).when(cache).clearAfterFlush();
+        manager.bindSharedRuntime(new SharedUserDataRuntime(current, cache));
+        var rejected = new java.util.concurrent.RejectedExecutionException("dispatcher failed after the writer");
+        try {
+            var result = manager.replaceSharedSqlBackendAsync(replacement, () -> {},
+                    task -> { task.run(); throw rejected; });
+            Throwable reported = assertThrows(java.util.concurrent.CompletionException.class,
+                    () -> result.toCompletableFuture().orTimeout(5, TimeUnit.SECONDS).join()).getCause();
+            assertSame(writerFailure == null ? rejected : writerFailure, reported);
+            if (writerFailure != null) assertSame(rejected, reported.getSuppressed()[0]);
+        } finally { manager.getTimer().shutdownNow(); }
     }
 
     @Test

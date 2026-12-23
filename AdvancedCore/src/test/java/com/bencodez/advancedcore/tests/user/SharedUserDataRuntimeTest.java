@@ -47,6 +47,47 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
+    void retainedFlushRejectsAnInlineExecutorHoldingReadAdmission() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        var rejected = new java.util.concurrent.CompletableFuture<Boolean>();
+        // A regression deadlocks this thread, so it must not keep the test JVM alive.
+        Thread caller = new Thread(() -> rejected.complete(runtime.withStorageReadAdmission(() -> {
+            runtime.retainForIncompleteShutdown();
+            return runtime.flushRetainedAsync(Runnable::run).toCompletableFuture().isCompletedExceptionally();
+        })), "inline-retained-flush");
+        caller.setDaemon(true);
+        caller.start();
+        assertTrue(rejected.get(5, TimeUnit.SECONDS));
+        runtime.flushRetainedAsync(Runnable::run).toCompletableFuture().join();
+    }
+
+    @Test
+    void publisherThatSwallowsAFailedCommitCannotRetireThePredecessor() {
+        SqlUserBackend a = mock(SqlUserBackend.class), b = mock(SqlUserBackend.class);
+        when(a.isOpen()).thenReturn(true);
+        when(b.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        IllegalStateException binding = new IllegalStateException("binding failed");
+        when(cache.prepareBackendBinding(org.mockito.ArgumentMatchers.same(b), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(() -> { throw binding; });
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(a, cache);
+        Runnable afterCommit = mock(Runnable.class);
+        IllegalStateException reported = assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(b,
+                commit -> { try { commit.run(); } catch (IllegalStateException swallowed) { } },
+                afterCommit, () -> false));
+        assertSame(binding, reported.getCause());
+        verify(afterCommit, never()).run();
+        verify(a, never()).close();
+        verify(cache).cancelRetirement();
+        assertSame(a, runtime.backend());
+    }
+
+    @Test
     void committedPredecessorRetiresWhenPublisherThrowsAfterCommit() {
         assertCommittedCleanupAfterFailure(true);
     }
