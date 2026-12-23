@@ -296,9 +296,16 @@ public class UserDataManager {
 	 */
 	public final void runStorageMaintenance(Runnable operation) {
 		Objects.requireNonNull(operation, "operation");
-		SharedUserDataRuntime runtime = sharedRuntime;
-		if (runtime == null && sharedRuntimeRetiring) {
-			throw new IllegalStateException("Shared user runtime retirement is still in progress");
+		SharedUserDataRuntime runtime;
+		synchronized (this) {
+			runtime = sharedRuntime;
+			// Maintenance that already entered may still nest its own operations.
+			if (sharedRuntimeIncompleteShutdown && !isStorageMaintenanceActive()) {
+				throw new IllegalStateException("Shared user storage is retained until restart");
+			}
+			if (runtime == null && sharedRuntimeRetiring) {
+				throw new IllegalStateException("Shared user runtime retirement is still in progress");
+			}
 		}
 		Runnable guarded = () -> {
 			int previous = storageMaintenanceDepth.get();
@@ -508,6 +515,24 @@ public class UserDataManager {
 		if (sharedRuntime != null) sharedRuntime.retainForIncompleteShutdown();
 		if (sharedRuntimeRetirementOwner != null && sharedRuntimeRetirementOwner != sharedRuntime)
 			sharedRuntimeRetirementOwner.retainForIncompleteShutdown();
+	}
+
+	/**
+	 * Save changes accepted before incomplete disable on the manager worker,
+	 * without closing the retained owners. The caller never waits for storage.
+	 */
+	public final CompletionStage<Void> flushRetainedSharedRuntimeAsync() {
+		SharedUserDataRuntime active, retired;
+		synchronized (this) {
+			if (!sharedRuntimeIncompleteShutdown) throw new IllegalStateException("Shared user runtime is not retained");
+			active = sharedRuntime;
+			retired = sharedRuntimeRetirementOwner == active ? null : sharedRuntimeRetirementOwner;
+		}
+		CompletableFuture<Void> first = active == null ? CompletableFuture.completedFuture(null)
+				: active.flushRetainedAsync(timer).toCompletableFuture();
+		CompletableFuture<Void> second = retired == null ? CompletableFuture.completedFuture(null)
+				: retired.flushRetainedAsync(timer).toCompletableFuture();
+		return CompletableFuture.allOf(first, second).minimalCompletionStage();
 	}
 
 	/**

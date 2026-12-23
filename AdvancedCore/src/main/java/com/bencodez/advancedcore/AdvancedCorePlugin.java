@@ -1454,6 +1454,11 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			userStorageShutdownIncomplete = true;
 			if (reload != null && reload.manager != null) reload.manager.retainSharedRuntimeForIncompleteShutdown();
 			if (config != null && config.manager != null) config.manager.retainSharedRuntimeForIncompleteShutdown();
+			UserDataManager reloadManager = reload == null ? null : reload.manager;
+			UserDataManager configManager = config == null ? null : config.manager;
+			// New changes are fenced above. Save the accepted ones; only closing the owners must wait for a restart.
+			if (reloadManager != null) saveRetainedUserData(reloadManager);
+			if (configManager != null && configManager != reloadManager) saveRetainedUserData(configManager);
 			getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
 			return;
 		}
@@ -1475,6 +1480,18 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			try { new com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle(this).shutdown(startedNanos); }
 			finally { if (javaPlugin == this) javaPlugin = null; }
 		}
+	}
+
+	private void saveRetainedUserData(UserDataManager manager) {
+		java.util.function.Consumer<Throwable> report = failure -> {
+			getLogger().warning("Failed to save user data during incomplete shutdown: " + failure.getMessage());
+			debug(failure);
+		};
+		try {
+			manager.flushRetainedSharedRuntimeAsync().whenComplete((ignored, failure) -> {
+				if (failure != null) report.accept(failure);
+			});
+		} catch (RuntimeException failure) { report.accept(failure); }
 	}
 
 	/**
@@ -1681,17 +1698,20 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			if (userStorage && current != null && !current.isSealed())
 				return !current.result.isDone() ? current.operation : rejectedStorageReload(current);
 			if (!userStorage) {
-				ReloadAttempt configOwner = current != null && !current.isSealed() ? current : configReloadAttempt;
-				if (configOwner != null && !configOwner.isSealed()) {
-					config = configOwner.reserve(() -> {
-						try { reloadAdvancedCoreNow(false); configResult.complete(null); }
-						catch (Throwable failure) { configResult.completeExceptionally(failure); }
-						finally { configDrain.complete(null); }
-					}, () -> {
-						configResult.completeExceptionally(new IllegalStateException("Reload admission is closed"));
-						configDrain.complete(null);
-					});
-					if (config != null) selected = configOwner;
+				Runnable work = () -> {
+					Throwable failure = null;
+					try { reloadAdvancedCoreNow(false); }
+					catch (Throwable reloadFailure) { failure = reloadFailure; }
+					deliverConfigReload(configResult, configDrain, failure, advancedCoreShutdownStarted);
+				};
+				Runnable abandoned = () -> deliverConfigReload(configResult, configDrain,
+						new IllegalStateException("Reload admission is closed"), true);
+				// Either attempt can seal before its reservation. Never replace a config
+				// root that still has running callbacks, or disable would lose track of it.
+				for (ReloadAttempt owner : new ReloadAttempt[] { current, configReloadAttempt }) {
+					if (owner == null || (config = owner.reserve(work, abandoned)) == null) continue;
+					selected = owner;
+					break;
 				}
 			}
 			if (selected == null) {
@@ -1715,6 +1735,19 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 					() -> beginSharedUserStorageReload(attempt.result), () -> {});
 		}
 		return attempt.operation;
+	}
+
+	/** Observers must never run on the disable thread or hold up callback retirement. */
+	private static void deliverConfigReload(CompletableFuture<Void> result, CompletableFuture<Void> drain,
+			Throwable failure, boolean isolateResult) {
+		Runnable deliver = () -> {
+			if (failure == null) result.complete(null);
+			else result.completeExceptionally(failure);
+		};
+		try {
+			if (isolateResult) CompletableFuture.runAsync(deliver);
+			else deliver.run();
+		} finally { CompletableFuture.runAsync(() -> drain.complete(null)); }
 	}
 
 	private com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation rejectedStorageReload(ReloadAttempt retained) {

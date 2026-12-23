@@ -78,6 +78,7 @@ class SharedUserStorageReloadSafetyTest {
         UserManager users = mock(UserManager.class);
         UserDataManager manager = mock(UserDataManager.class);
         when(manager.hasSharedRuntime()).thenReturn(true);
+        when(manager.flushRetainedSharedRuntimeAsync()).thenReturn(CompletableFuture.completedFuture(null));
         when(users.getDataManager()).thenReturn(manager);
         when(plugin.getLoadedUserManager()).thenReturn(users);
         var scheduler = mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
@@ -759,7 +760,8 @@ class SharedUserStorageReloadSafetyTest {
         var originalTimer = manager.getTimer();
         var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
         AtomicReference<Runnable> closeWriter = new AtomicReference<>();
-        doAnswer(call -> { closeWriter.set(call.getArgument(0)); return null; }).when(timer).execute(any());
+        // The final save queued by disable follows the close captured here.
+        doAnswer(call -> { closeWriter.compareAndSet(null, call.getArgument(0)); return null; }).when(timer).execute(any());
         Field timerField = UserDataManager.class.getDeclaredField("timer");
         timerField.setAccessible(true); timerField.set(manager, timer);
         originalTimer.shutdownNow();
@@ -863,6 +865,101 @@ class SharedUserStorageReloadSafetyTest {
         assertFalse(existing.isAlive()); assertFalse(preparation.isAlive());
         assertNull(failure.get());
         operation.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void incompleteDisableSavesAcceptedChangesWithoutClosingRetainedOwners() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        UserDataManager manager = new UserDataManager(fixture.plugin);
+        when(fixture.plugin.getLoadedUserManager().getDataManager()).thenReturn(manager);
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        when(backend.storageType()).thenReturn(UserStorage.SQLITE);
+        UUID user = UUID.randomUUID();
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of(user));
+        CountDownLatch saved = new CountDownLatch(1);
+        AtomicReference<Thread> saver = new AtomicReference<>();
+        doAnswer(call -> { saver.set(Thread.currentThread()); saved.countDown(); return null; })
+                .when(cache).flush(eq(user), any(), any());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        manager.bindSharedRuntime(runtime);
+        CountDownLatch preparing = new CountDownLatch(1), release = new CountDownLatch(1);
+        when(fixture.plugin.getOptions().getStorageType()).thenAnswer(call -> {
+            preparing.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        });
+        fixture.plugin.beginSharedUserStorageReload(true);
+        fixture.main.getFirst().run();
+        Thread preparation = new Thread(fixture.async.getFirst(), "preparation-during-disable");
+        try {
+            preparation.start(); assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            fixture.plugin.onDisable();
+            assertTrue(saved.await(5, TimeUnit.SECONDS), "accepted changes must be saved while the reload is still running");
+            org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), saver.get());
+            verify(backend, never()).close();
+            assertThrows(IllegalStateException.class, () -> runtime.withStorageReadAdmission(() -> "fresh"));
+        } finally { release.countDown(); preparation.join(5000); manager.getTimer().shutdownNow(); }
+    }
+
+    @Test
+    void retainedManagerRejectsFreshMaintenanceButNotNestedMaintenance() throws Exception {
+        UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class));
+        var runs = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            manager.runStorageMaintenance(() -> {
+                manager.retainSharedRuntimeForIncompleteShutdown();
+                manager.runStorageMaintenance(runs::incrementAndGet);
+            });
+            assertEquals(1, runs.get());
+            assertThrows(IllegalStateException.class, () -> manager.runStorageMaintenance(runs::incrementAndGet));
+            assertEquals(1, runs.get());
+        } finally { manager.getTimer().shutdownNow(); }
+    }
+
+    @Test
+    void lostStorageReservationJoinsTheRunningConfigRootInsteadOfReplacingIt() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        var serverData = fixture.plugin.getServerDataFile();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            if (calls.incrementAndGet() == 1) { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); }
+            throw new IllegalStateException("config exits without finalization");
+        }).when(serverData).reloadData();
+        Thread caller = new Thread(() -> fixture.plugin.beginSharedUserStorageReload(false), "running-config-root");
+        try {
+            caller.start(); assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Object root = getPrivateField(fixture.plugin, "configReloadAttempt");
+            fixture.plugin.beginSharedUserStorageReload(true);
+            Object storage = getPrivateField(fixture.plugin, "userStorageReloadAttempt");
+            // Stand in for the attempt closing admission between selection and reservation.
+            Field stopping = storage.getClass().getDeclaredField("stopping");
+            stopping.setAccessible(true); stopping.setBoolean(storage, true);
+            var joined = fixture.plugin.beginSharedUserStorageReload(false);
+            assertRequestFailed(joined.result());
+            joined.quiescence().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertSame(root, getPrivateField(fixture.plugin, "configReloadAttempt"),
+                    "a running config root must stay visible to disable");
+        } finally { release.countDown(); caller.join(5000); }
+        assertFalse(caller.isAlive());
+    }
+
+    @Test
+    void rejectedConfigObserversNeverRunOnTheRejectingThread() throws Exception {
+        Method deliver = AdvancedCorePlugin.class.getDeclaredMethod("deliverConfigReload",
+                CompletableFuture.class, CompletableFuture.class, Throwable.class, boolean.class);
+        deliver.setAccessible(true);
+        var result = new CompletableFuture<Void>();
+        var drain = new CompletableFuture<Void>();
+        CountDownLatch observed = new CountDownLatch(2);
+        AtomicReference<Thread> resultThread = new AtomicReference<>(), drainThread = new AtomicReference<>();
+        result.whenComplete((value, failure) -> { resultThread.set(Thread.currentThread()); observed.countDown(); });
+        drain.whenComplete((value, failure) -> { drainThread.set(Thread.currentThread()); observed.countDown(); });
+        deliver.invoke(null, result, drain, new IllegalStateException("closed"), true);
+        assertTrue(observed.await(5, TimeUnit.SECONDS));
+        org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), resultThread.get());
+        org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), drainThread.get());
+        assertTrue(result.isCompletedExceptionally());
     }
 
     @Test

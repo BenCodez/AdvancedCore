@@ -46,6 +46,28 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
+    void publisherThatSwallowsAFailedCommitCannotRetireThePredecessor() {
+        SqlUserBackend a = mock(SqlUserBackend.class), b = mock(SqlUserBackend.class);
+        when(a.isOpen()).thenReturn(true);
+        when(b.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        IllegalStateException binding = new IllegalStateException("binding failed");
+        when(cache.prepareBackendBinding(org.mockito.ArgumentMatchers.same(b), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(() -> { throw binding; });
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(a, cache);
+        Runnable afterCommit = mock(Runnable.class);
+        IllegalStateException reported = assertThrows(IllegalStateException.class, () -> runtime.replaceBackend(b,
+                commit -> { try { commit.run(); } catch (IllegalStateException swallowed) { } },
+                afterCommit, () -> false));
+        assertSame(binding, reported.getCause());
+        verify(afterCommit, never()).run();
+        verify(a, never()).close();
+        verify(cache).cancelRetirement();
+        assertSame(a, runtime.backend());
+    }
+
+    @Test
     void committedPredecessorRetiresWhenPublisherThrowsAfterCommit() {
         assertCommittedCleanupAfterFailure(true);
     }

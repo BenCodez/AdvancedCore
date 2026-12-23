@@ -311,6 +311,7 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 				cacheOwner.clearAfterFlush();
 				Runnable prepared = prepareBinding ? cacheOwner.prepareBackendBinding(replacement, admission) : null;
 				boolean[] publicationOpen = { true }, commitRequested = { false };
+				Throwable[] commitFailure = { null };
 				Runnable bindRoute = () -> {
 					if (prepared == null) cacheOwner.bindBackend(replacement);
 					else prepared.run();
@@ -322,13 +323,22 @@ public final class SharedUserDataRuntime implements AutoCloseable {
 						throw new IllegalStateException("Prepared route commit is outside its publication writer");
 					if (commitRequested[0]) throw new IllegalStateException("Shared route commit already requested");
 					commitRequested[0] = true;
-					if (prepared != null) bindRoute.run();
+					if (prepared != null) {
+						try { bindRoute.run(); }
+						catch (RuntimeException | Error failure) {
+							commitFailure[0] = failure;
+							throw failure;
+						}
+					}
 				};
 				publicationAttempted = true;
 				admission.phase = 1;
 				try { publishNative.accept(commit); }
 				finally { publicationOpen[0] = false; admission.phase = 2; }
 				if (!commitRequested[0]) throw new IllegalStateException("Native publisher did not commit the shared route");
+				// A publisher that swallowed the failure must not retire the predecessor below.
+				if (commitFailure[0] != null)
+					throw new IllegalStateException("Shared route commit failed", commitFailure[0]);
 				// Existing extension hooks may block or fail. They retain writer
 				// custody but never run inside the native publisher's short monitor.
 				if (prepared == null) bindRoute.run();
@@ -396,6 +406,32 @@ public final class SharedUserDataRuntime implements AutoCloseable {
     public void retainForIncompleteShutdown() {
         incompleteShutdown = true;
         retiring.set(true);
+    }
+
+    /**
+     * Save changes accepted before {@link #retainForIncompleteShutdown()}. The writer waits
+     * for admitted work, including a running replacement, and leaves every owner open.
+     */
+    public CompletionStage<Void> flushRetainedAsync(Executor executor) {
+        Objects.requireNonNull(executor, "executor");
+        if (!incompleteShutdown) throw new IllegalStateException("Shared user runtime is not retained");
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        try {
+            executor.execute(() -> {
+                try {
+                    cacheOwner.requireBlockingAllowed();
+                    lifecycle.writeLock().lock();
+                    try {
+                        // An unconfirmed publication cannot prove which store should receive the changes.
+                        if (publicationUnconfirmed) throw new IllegalStateException(
+                                "Storage publication is unconfirmed; accepted changes were not saved");
+                        if (!closed) flushAllInternal();
+                    } finally { lifecycle.writeLock().unlock(); }
+                    result.complete(null);
+                } catch (Throwable failure) { result.completeExceptionally(failure); }
+            });
+        } catch (RuntimeException | Error failure) { result.completeExceptionally(failure); }
+        return result.minimalCompletionStage();
     }
 
 	/** Admit a native bulk operation for the life of its provider access. */
