@@ -46,6 +46,25 @@ class SharedUserDataRuntimeTest {
     }
 
     @Test
+    void retainedFlushRejectsAnInlineExecutorHoldingReadAdmission() throws Exception {
+        SqlUserBackend backend = mock(SqlUserBackend.class);
+        when(backend.isOpen()).thenReturn(true);
+        UserCacheOwner cache = mock(UserCacheOwner.class);
+        when(cache.cachedUsers()).thenReturn(Set.of());
+        SharedUserDataRuntime runtime = new SharedUserDataRuntime(backend, cache);
+        var rejected = new java.util.concurrent.CompletableFuture<Boolean>();
+        // A regression deadlocks this thread, so it must not keep the test JVM alive.
+        Thread caller = new Thread(() -> rejected.complete(runtime.withStorageReadAdmission(() -> {
+            runtime.retainForIncompleteShutdown();
+            return runtime.flushRetainedAsync(Runnable::run).toCompletableFuture().isCompletedExceptionally();
+        })), "inline-retained-flush");
+        caller.setDaemon(true);
+        caller.start();
+        assertTrue(rejected.get(5, TimeUnit.SECONDS));
+        runtime.flushRetainedAsync(Runnable::run).toCompletableFuture().join();
+    }
+
+    @Test
     void publisherThatSwallowsAFailedCommitCannotRetireThePredecessor() {
         SqlUserBackend a = mock(SqlUserBackend.class), b = mock(SqlUserBackend.class);
         when(a.isOpen()).thenReturn(true);

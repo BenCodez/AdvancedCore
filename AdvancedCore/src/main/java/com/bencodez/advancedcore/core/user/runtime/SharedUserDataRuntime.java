@@ -419,6 +419,8 @@ public final class SharedUserDataRuntime implements AutoCloseable {
         try {
             executor.execute(() -> {
                 try {
+                    // An inline executor may still hold read admission, which cannot be upgraded.
+                    rejectReentrantTransition();
                     cacheOwner.requireBlockingAllowed();
                     lifecycle.writeLock().lock();
                     try {

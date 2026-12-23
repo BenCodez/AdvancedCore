@@ -1459,6 +1459,8 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			// New changes are fenced above. Save the accepted ones; only closing the owners must wait for a restart.
 			if (reloadManager != null) saveRetainedUserData(reloadManager);
 			if (configManager != null && configManager != reloadManager) saveRetainedUserData(configManager);
+			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
+			saveRetainedServerData(reload, config);
 			getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
 			return;
 		}
@@ -1492,6 +1494,39 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				if (failure != null) report.accept(failure);
 			});
 		} catch (RuntimeException failure) { report.accept(failure); }
+	}
+
+	/**
+	 * Stop item delivery and permission expiry now, then save both once the running reload
+	 * has finished. Saving earlier could write partly reloaded server data over the file.
+	 */
+	private void saveRetainedServerData(ReloadAttempt reload, ReloadAttempt config) {
+		var inventory = getFullInventoryHandler();
+		var permissions = getPermissionHandler();
+		if (inventory == null && permissions == null) return;
+		CompletableFuture<Void> none = CompletableFuture.completedFuture(null);
+		CompletableFuture<Void> producers = CompletableFuture.allOf(reload == null ? none : reload.drained,
+				config == null ? none : config.drained);
+		var worker = java.util.concurrent.Executors.newSingleThreadExecutor(
+				com.bencodez.advancedcore.core.runtime.AdvancedCoreRuntime.daemonThreads("AdvancedCore-Retained-Persistence"));
+		java.util.concurrent.Executor afterProducers = task -> producers.whenComplete(
+				(ignored, failure) -> worker.execute(task));
+		CompletableFuture<Void> items = retainedSave("pending inventory items",
+				() -> inventory == null ? none : inventory.shutdownAsync(afterProducers));
+		CompletableFuture<Void> timed = retainedSave("timed permissions",
+				() -> permissions == null ? none : permissions.shutDownAsync(afterProducers));
+		CompletableFuture.allOf(items, timed).whenComplete((ignored, failure) -> worker.shutdown());
+	}
+
+	private CompletableFuture<Void> retainedSave(String name, java.util.function.Supplier<CompletionStage<Void>> save) {
+		CompletableFuture<Void> saved;
+		try { saved = save.get().toCompletableFuture(); }
+		catch (RuntimeException failure) { saved = CompletableFuture.failedFuture(failure); }
+		return saved.whenComplete((ignored, failure) -> {
+			if (failure == null) return;
+			getLogger().warning("Failed to save " + name + " during incomplete shutdown: " + failure.getMessage());
+			debug(failure);
+		});
 	}
 
 	/**
@@ -1702,14 +1737,15 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 					Throwable failure = null;
 					try { reloadAdvancedCoreNow(false); }
 					catch (Throwable reloadFailure) { failure = reloadFailure; }
-					deliverConfigReload(configResult, configDrain, failure, advancedCoreShutdownStarted);
+					deliverConfigReload(configResult, failure, advancedCoreShutdownStarted);
 				};
-				Runnable abandoned = () -> deliverConfigReload(configResult, configDrain,
+				Runnable abandoned = () -> deliverConfigReload(configResult,
 						new IllegalStateException("Reload admission is closed"), true);
+				Runnable retired = () -> CompletableFuture.runAsync(() -> configDrain.complete(null));
 				// Either attempt can seal before its reservation. Never replace a config
 				// root that still has running callbacks, or disable would lose track of it.
 				for (ReloadAttempt owner : new ReloadAttempt[] { current, configReloadAttempt }) {
-					if (owner == null || (config = owner.reserve(work, abandoned)) == null) continue;
+					if (owner == null || (config = owner.reserve(work, abandoned, retired)) == null) continue;
 					selected = owner;
 					break;
 				}
@@ -1737,17 +1773,14 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		return attempt.operation;
 	}
 
-	/** Observers must never run on the disable thread or hold up callback retirement. */
-	private static void deliverConfigReload(CompletableFuture<Void> result, CompletableFuture<Void> drain,
-			Throwable failure, boolean isolateResult) {
+	/** Observers of a rejected request must never run on the disable thread. */
+	private static void deliverConfigReload(CompletableFuture<Void> result, Throwable failure, boolean isolateResult) {
 		Runnable deliver = () -> {
 			if (failure == null) result.complete(null);
 			else result.completeExceptionally(failure);
 		};
-		try {
-			if (isolateResult) CompletableFuture.runAsync(deliver);
-			else deliver.run();
-		} finally { CompletableFuture.runAsync(() -> drain.complete(null)); }
+		if (isolateResult) CompletableFuture.runAsync(deliver);
+		else deliver.run();
 	}
 
 	private com.bencodez.advancedcore.lifecycle.UserStorageReloadOperation rejectedStorageReload(ReloadAttempt retained) {
@@ -1788,9 +1821,14 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 
 		synchronized boolean isSealed() { return sealed; }
 
-		synchronized ReloadCallback reserve(Runnable work, Runnable abandoned) {
+		ReloadCallback reserve(Runnable work, Runnable abandoned) {
+			return reserve(work, abandoned, () -> {});
+		}
+
+		/** The retired action runs once the callback has left custody, so it must only hand off work. */
+		synchronized ReloadCallback reserve(Runnable work, Runnable abandoned, Runnable retired) {
 			if (stopping || sealed) return null;
-			ReloadCallback callback = new ReloadCallback(work, abandoned);
+			ReloadCallback callback = new ReloadCallback(work, abandoned, retired);
 			callbacks.add(callback);
 			return callback;
 		}
@@ -1838,10 +1876,12 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		}
 
 		final class ReloadCallback implements Runnable {
-			final Runnable work, abandoned;
+			final Runnable work, abandoned, retired;
 			int state; // 0 queued, 1 running, 2 retired
 			boolean dispatching, abandoning;
-			ReloadCallback(Runnable work, Runnable abandoned) { this.work = work; this.abandoned = abandoned; }
+			ReloadCallback(Runnable work, Runnable abandoned, Runnable retired) {
+				this.work = work; this.abandoned = abandoned; this.retired = retired;
+			}
 
 			void dispatch(java.util.function.Consumer<Runnable> dispatcher) {
 				boolean entered;
@@ -1877,7 +1917,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 				}
 			}
 			void removeIfRetired() {
-				if (state == 2 && !dispatching && !abandoning) callbacks.remove(this);
+				if (state == 2 && !dispatching && !abandoning && callbacks.remove(this)) retired.run();
 			}
 			void reject() {
 				synchronized (ReloadAttempt.this) {

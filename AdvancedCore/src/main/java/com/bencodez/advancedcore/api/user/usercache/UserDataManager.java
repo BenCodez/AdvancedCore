@@ -452,30 +452,36 @@ public class UserDataManager {
 			private final AtomicInteger execution = new AtomicInteger();
 			private final java.util.concurrent.atomic.AtomicReference<Throwable> dispatchFailure = new java.util.concurrent.atomic.AtomicReference<>();
 			private final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean();
+			private volatile boolean writerRetired, dispatchReturned;
 			@Override public void run() {
 				if (!execution.compareAndSet(0, 1)) return;
 				try { super.run(); }
-				finally { execution.set(2); finishRetirement(); }
+				finally { execution.set(2); writerRetired = true; finishRetirement(); }
 			}
 			@Override public boolean cancel(boolean mayInterruptIfRunning) {
 				if (!execution.compareAndSet(0, 2)) return false;
 				return super.cancel(false);
 			}
 			@Override protected void done() {
-				if (execution.get() == 2) finishRetirement();
+				if (execution.get() == 2) { writerRetired = true; finishRetirement(); }
 			}
 			void dispatchFailed(Throwable failure) {
 				dispatchFailure.compareAndSet(null, failure);
 				if (execution.compareAndSet(0, 2)) super.setException(failure);
-				// An entered writer alone settles custody in its run/finally.
+				dispatchReturned();
+			}
+			void dispatchReturned() {
+				dispatchReturned = true;
+				finishRetirement();
 			}
 			private void finishRetirement() {
-				if (!settled.compareAndSet(false, true)) return;
-				Throwable failure = dispatchFailure.get();
+				// The writer can finish before its dispatcher throws. Both outcomes must be known.
+				if (!writerRetired || !dispatchReturned || !settled.compareAndSet(false, true)) return;
+				Throwable rejected = dispatchFailure.get(), failure = rejected;
 				try { get(); }
 				catch (java.util.concurrent.ExecutionException thrown) {
-					if (failure == null) failure = thrown.getCause();
-					else if (failure != thrown.getCause()) failure.addSuppressed(thrown.getCause());
+					failure = thrown.getCause();
+					if (rejected != null && rejected != failure) failure.addSuppressed(rejected);
 				}
 				catch (InterruptedException thrown) { Thread.currentThread().interrupt(); failure = thrown; }
 				catch (java.util.concurrent.CancellationException thrown) { failure = thrown; }
@@ -492,7 +498,9 @@ public class UserDataManager {
 		try { dispatch.accept(writer); }
 		catch (RuntimeException | Error failure) {
 			writer.dispatchFailed(failure);
+			return completion.minimalCompletionStage();
 		}
+		writer.dispatchReturned();
 		return completion.minimalCompletionStage();
 	}
 
