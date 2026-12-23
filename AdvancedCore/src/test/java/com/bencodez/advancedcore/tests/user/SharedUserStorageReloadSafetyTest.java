@@ -1032,6 +1032,45 @@ class SharedUserStorageReloadSafetyTest {
     }
 
     @Test
+    void incompleteDisableStopsBackgroundWorkWithoutBlockingTheServerThread() throws Exception {
+        ReloadFixture fixture = reloadFixture();
+        doNothing().when(fixture.plugin).debug(any(Throwable.class));
+        var checker = mock(com.bencodez.advancedcore.api.time.TimeChecker.class);
+        var checkerTimer = mock(java.util.concurrent.ScheduledExecutorService.class);
+        when(checker.getTimer()).thenReturn(checkerTimer);
+        // One failing owner must not leave the others running.
+        doThrow(new IllegalStateException("queued update")).when(checker).cancelQueuedUpdate();
+        doReturn(checker).when(fixture.plugin).getTimeChecker();
+        var login = mock(java.util.concurrent.ScheduledExecutorService.class);
+        doReturn(login).when(fixture.plugin).getLoginTimer();
+        var rewards = fixture.plugin.getRewardHandler();
+        CountDownLatch retiring = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicReference<Thread> retirer = new AtomicReference<>();
+        doAnswer(call -> {
+            retirer.set(Thread.currentThread()); retiring.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        }).when(rewards).shutdown();
+        CountDownLatch preparing = new CountDownLatch(1);
+        when(fixture.plugin.getOptions().getStorageType()).thenAnswer(call -> {
+            preparing.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)); return null;
+        });
+        fixture.plugin.beginSharedUserStorageReload(true);
+        fixture.main.getFirst().run();
+        Thread preparation = new Thread(fixture.async.getFirst(), "preparation-before-producer-retirement");
+        try {
+            preparation.start(); assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            fixture.plugin.onDisable();
+            verify(checker).beginShutdown();
+            verify(checker).cancelActiveTransitionsAndClosePersistence();
+            verify(rewards).beginShutdown();
+            verify(login).shutdown();
+            assertTrue(retiring.await(5, TimeUnit.SECONDS));
+            org.junit.jupiter.api.Assertions.assertNotSame(Thread.currentThread(), retirer.get());
+            assertTrue(retirer.get().isDaemon());
+        } finally { release.countDown(); preparation.join(5000); }
+    }
+
+    @Test
     void dispatchFailureAfterAnInlineWriterIsReported() {
         assertInlineDispatchFailure(null);
     }

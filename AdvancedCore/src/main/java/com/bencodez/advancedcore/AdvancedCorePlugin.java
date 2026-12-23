@@ -1461,26 +1461,66 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			if (configManager != null && configManager != reloadManager) saveRetainedUserData(configManager);
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			saveRetainedServerData(reload, config);
+			retireNonStorageProducers();
 			getLogger().warning("User storage shutdown incomplete; retaining owners until restart");
 			return;
 		}
 		try {
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
-			var presence = playerPresenceService;
-			playerPresenceService = null;
-			try {
-				if (presence != null) presence.close();
-			} finally {
-				var lookup = playerPresenceLookup;
-				playerPresenceLookup = null;
-				if (lookup != null) {
-					try { lookup.close(); }
-					finally { org.bukkit.event.HandlerList.unregisterAll(lookup); }
-				}
-			}
+			closePlayerPresence();
 		} finally {
 			try { new com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle(this).shutdown(startedNanos); }
 			finally { if (javaPlugin == this) javaPlugin = null; }
+		}
+	}
+
+	private void closePlayerPresence() {
+		var presence = playerPresenceService;
+		playerPresenceService = null;
+		try {
+			if (presence != null) presence.close();
+		} finally {
+			var lookup = playerPresenceLookup;
+			playerPresenceLookup = null;
+			if (lookup != null) {
+				try { lookup.close(); }
+				finally { org.bukkit.event.HandlerList.unregisterAll(lookup); }
+			}
+		}
+	}
+
+	/** Stop background work that does not own storage. Final saves are already queued, so their timer may close too. */
+	private void retireNonStorageProducers() {
+		retireProducer("player presence", this::closePlayerPresence);
+		retireProducer("time changes", () -> {
+			TimeChecker checker = getTimeChecker();
+			if (checker == null) return;
+			checker.beginShutdown();
+			checker.cancelActiveTransitionsAndClosePersistence();
+			checker.cancelQueuedUpdate();
+			if (checker.getTimer() != null) checker.getTimer().shutdown();
+		});
+		retireProducer("delayed rewards", () -> {
+			RewardHandler rewards = getRewardHandler();
+			if (rewards == null) return;
+			rewards.beginShutdown();
+			// Running rewards keep their normal grace, but never on the server thread.
+			com.bencodez.advancedcore.core.runtime.AdvancedCoreRuntime.daemonThreads("AdvancedCore-Retained-Rewards")
+					.newThread(rewards::shutdown).start();
+		});
+		retireProducer("login timer", () -> {
+			if (getLoginTimer() != null) getLoginTimer().shutdown();
+		});
+		retireProducer("holograms", () -> {
+			if (getHologramHandler() != null) getHologramHandler().onShutDown();
+		});
+	}
+
+	private void retireProducer(String name, Runnable retirement) {
+		try { retirement.run(); }
+		catch (RuntimeException failure) {
+			getLogger().warning("Failed to stop " + name + " during incomplete shutdown: " + failure.getMessage());
+			debug(failure);
 		}
 	}
 
