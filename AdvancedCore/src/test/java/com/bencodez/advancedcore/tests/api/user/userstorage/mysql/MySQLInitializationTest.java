@@ -19,21 +19,28 @@ import com.bencodez.simpleapi.sql.mysql.ConnectionManager;
 
 class MySQLInitializationTest {
     @Test void rejectedAuthenticationAbortsBeforeUninitializedPluginHooksAndReleasesWorkers() throws Exception {
+        assertStartupRejected(new SQLException("Access denied for test account", "28000", 1045));
+    }
+
+    @Test void mysql1040TooManyConnectionsAbortsBeforePluginHooksAndReleasesWorkers() throws Exception {
+        assertStartupRejected(new java.sql.SQLNonTransientConnectionException("Too many connections", "08004", 1040));
+    }
+
+    private void assertStartupRejected(SQLException rejection) throws Exception {
         AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
         when(plugin.getOptions().getDebug().isDebug()).thenReturn(true);
-        SQLException authentication = new SQLException("Access denied for test account", "28000", 1045);
         ArrayList<ExecutorService> workers = new ArrayList<>();
         try (var executors = mockStatic(Executors.class);
              var managers = mockConstruction(ConnectionManager.class, (manager, context) -> {
                  when(manager.open()).thenReturn(false);
-                 when(manager.getLastOpenFailure()).thenReturn(authentication);
+                 when(manager.getLastOpenFailure()).thenReturn(rejection);
              })) {
             executors.when(() -> Executors.newFixedThreadPool(anyInt())).thenAnswer(call -> {
                 ExecutorService worker = mock(ExecutorService.class); workers.add(worker); return worker;
             });
             IllegalStateException failure = assertThrows(IllegalStateException.class,
                     () -> new MySQL(plugin, "Users", config()));
-            assertSame(authentication, failure.getCause());
+            assertSame(rejection, failure.getCause());
             verify(plugin, never()).getLogger();
             verify(plugin, never()).getUserManager();
             assertEquals(2, workers.size());
