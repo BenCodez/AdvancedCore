@@ -17,7 +17,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
 
 /** One startup generation. Only the worker opens storage. The platform owner admits it or cancels it. */
-final class SqlStartupRecovery implements AutoCloseable {
+final class SqlStartupRecovery {
     private final ScheduledExecutorService worker;
     private final Consumer<Runnable> dispatch;
     private final Supplier<MySQL> open;
@@ -94,7 +94,9 @@ final class SqlStartupRecovery implements AutoCloseable {
                     // The lifecycle worker is already retiring.
                 }
             }
-            close();
+            // Already on the worker. Disable may have claimed the pool first.
+            MySQL abandoned = cancelAndTakePending();
+            if (abandoned != null) abandoned.close();
         }
     }
 
@@ -139,15 +141,13 @@ final class SqlStartupRecovery implements AutoCloseable {
         if (retries > 0 && logRecovery) logger.info("SQL user storage recovered after " + retries + " retries.");
     }
 
-    @Override public void close() {
-        MySQL abandoned;
-        synchronized (this) {
-            closed = true;
-            if (scheduled != null) scheduled.cancel(false);
-            abandoned = pending;
-            pending = null;
-        }
-        if (abandoned != null) abandoned.close();
+    /** Fence stale owner callbacks immediately. JDBC cleanup belongs to the retirement worker. */
+    synchronized MySQL cancelAndTakePending() {
+        closed = true;
+        if (scheduled != null) scheduled.cancel(false);
+        MySQL abandoned = pending;
+        pending = null;
+        return abandoned;
     }
 
     static boolean retryable(Throwable failure) {

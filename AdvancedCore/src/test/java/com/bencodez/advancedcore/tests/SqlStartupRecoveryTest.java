@@ -33,6 +33,13 @@ class SqlStartupRecoveryTest {
         Field load = AdvancedCorePlugin.class.getDeclaredField("loadUserData");
         load.setAccessible(true);
         load.setBoolean(plugin, true);
+        Field lock = AdvancedCorePlugin.class.getDeclaredField("pendingNativeUserStorageCloseLock");
+        lock.setAccessible(true);
+        lock.set(plugin, new Object());
+        Field pending = AdvancedCorePlugin.class.getDeclaredField("pendingNativeUserStorageCloses");
+        pending.setAccessible(true);
+        pending.set(plugin, new ArrayList<>());
+        doCallRealMethod().when(plugin).closePendingNativeUserStorageOwners();
         config.set("DataStorage", "MYSQL");
         config.set("Database.Host", "localhost");
         config.set("Database.Port", 3306);
@@ -62,9 +69,9 @@ class SqlStartupRecoveryTest {
     }
 
     private void cancel() throws Exception {
-        Field field = AdvancedCorePlugin.class.getDeclaredField("sqlStartup");
-        field.setAccessible(true);
-        ((AutoCloseable) field.get(plugin)).close();
+        var method = AdvancedCorePlugin.class.getDeclaredMethod("cancelSqlStartup");
+        method.setAccessible(true);
+        method.invoke(plugin);
     }
 
     private void reject(Exception failure) throws Exception {
@@ -187,14 +194,30 @@ class SqlStartupRecoveryTest {
         verify(plugin.getServer().getPluginManager()).disablePlugin(plugin);
     }
 
-    @Test void shutdownClosesAlreadyOpenedStorageBeforeOwnerCallback() throws Exception {
+    @Test void shutdownTransfersPendingPoolToAsyncRetirementWithoutPublishing() throws Exception {
         assertTrue(start());
         try (var tables = mockConstruction(MySQL.class)) {
             workers.remove().run();
+            MySQL pending = tables.constructed().get(0);
             cancel();
             owners.remove().run();
-            verify(tables.constructed().get(0)).close();
             verify(plugin, never()).setMysql(any());
+            verify(pending, never()).close();
+            Thread owner = Thread.currentThread();
+            doAnswer(call -> {
+                assertNotSame(owner, Thread.currentThread());
+                return null;
+            }).when(pending).close();
+            when(plugin.isLoadUserData()).thenReturn(true);
+            doReturn(null).when(plugin).getLoadedUserManager();
+            doReturn(null).when(plugin).getNativeUserStorageOwner();
+            doReturn(null).when(plugin).getMysql();
+            var platform = new com.bencodez.advancedcore.bukkit.runtime.BukkitRuntimePlatform(plugin);
+            var retirement = platform.getClass().getDeclaredMethod("closeUserStorageAfterSharedRetirement");
+            retirement.setAccessible(true);
+            ((java.util.concurrent.CompletionStage<?>) retirement.invoke(platform))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            verify(pending).close();
         }
     }
 }

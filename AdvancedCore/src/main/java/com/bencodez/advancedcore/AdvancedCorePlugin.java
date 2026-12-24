@@ -1452,12 +1452,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			advancedCoreShutdownStarted = true;
 		}
 		try {
-			SqlStartupRecovery startup = sqlStartup;
-			sqlStartup = null;
-			if (startup != null) {
-				try { startup.close(); }
-				catch (RuntimeException failure) { getLogger().warning("Could not close pending SQL storage"); }
-			}
+			cancelSqlStartup();
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			var presence = playerPresenceService;
 			playerPresenceService = null;
@@ -1576,16 +1571,30 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		return true;
 	}
 
+	private void cancelSqlStartup() {
+		SqlStartupRecovery startup = sqlStartup;
+		sqlStartup = null;
+		if (startup != null) deferStartupClose(startup.cancelAndTakePending());
+	}
+
+	// BukkitRuntimePlatform drains this queue in its tracked asynchronous owner-close stage.
+	private void deferStartupClose(MySQL unpublished) {
+		if (unpublished == null) return;
+		synchronized (pendingNativeUserStorageCloseLock) {
+			pendingNativeUserStorageCloses.add(new NativeUserStorageClose(unpublished, null));
+		}
+	}
+
 	private void completeSqlStartup(MySQL ready) {
 		if (!isEnabled() || sqlStartup == null) {
-			ready.close();
+			deferStartupClose(ready);
 			return;
 		}
 		try {
 			setMysql(ready);
 			finishEnable();
 		} catch (RuntimeException | Error failure) {
-			if (mysql != ready) ready.close();
+			if (mysql != ready) deferStartupClose(ready);
 			getLogger().severe("Could not finish plugin initialization after opening SQL user storage.");
 			getServer().getPluginManager().disablePlugin(this);
 			throw failure;
