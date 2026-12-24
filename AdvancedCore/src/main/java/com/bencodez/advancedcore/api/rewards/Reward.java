@@ -2152,6 +2152,8 @@ public class Reward {
 				.header("Directly defined reward file. WRONG PLACE TO EDIT THIS! DO NOT EDIT");
 		reward.getConfig().setDirectlyDefinedReward(true);
 		reward.getConfig().save(reward.getConfig().getFileData());
+		// Set even if the save failed: an unreadable snapshot keeps the queued reward for a later replay,
+		// while a normal reference would resolve to an empty reward and count as given.
 		generatedSnapshotCreated = true;
 	}
 

@@ -27,6 +27,7 @@ import com.bencodez.advancedcore.api.rewards.QueuedGeneratedReward;
 import com.bencodez.advancedcore.api.rewards.Reward;
 import com.bencodez.advancedcore.api.rewards.RewardHandler;
 import com.bencodez.advancedcore.api.rewards.RewardLoader;
+import com.bencodez.advancedcore.api.rewards.RewardOptions;
 import com.bencodez.advancedcore.api.rewards.RewardRegistry;
 
 class RewardLoaderSecurityTest {
@@ -150,6 +151,66 @@ class RewardLoaderSecurityTest {
 		assertEquals(List.of("second"), saved.getStringList("Messages"));
 		assertTrue(saved.getBoolean("DirectlyDefinedReward"));
 		verify(logger, never()).warning(org.mockito.ArgumentMatchers.anyString());
+	}
+
+	@Test
+	void queuedRewardIsRetainedWhenItsSnapshotCouldNotBeWritten() throws Exception {
+		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
+		com.bencodez.advancedcore.api.user.AdvancedCoreUser user =
+				mock(com.bencodez.advancedcore.api.user.AdvancedCoreUser.class);
+		String uuid = UUID.randomUUID().toString();
+
+		when(plugin.getDataFolder()).thenReturn(tempDir);
+		when(plugin.getOptions()).thenReturn(options);
+		when(plugin.getLogger()).thenReturn(mock(Logger.class));
+		when(plugin.isEnabled()).thenReturn(true);
+		when(user.getUUID()).thenReturn(uuid);
+		AdvancedCorePlugin.setInstance(plugin);
+		RewardHandler handler = new RewardHandler(plugin);
+		when(plugin.getRewardHandler()).thenReturn(handler);
+
+		// A directory in the snapshot's place makes every write to it fail.
+		File snapshot = new File(handler.getDefaultFolder(), "DirectlyDefined/Effect.yml");
+		assertTrue(snapshot.mkdirs());
+		YamlConfiguration data = new YamlConfiguration();
+		data.set("Messages", List.of("queued"));
+		Reward reward = new Reward("Effect", data);
+		java.lang.reflect.Field pluginField = Reward.class.getDeclaredField("plugin");
+		pluginField.setAccessible(true);
+		pluginField.set(reward, plugin);
+
+		com.bencodez.advancedcore.api.misc.files.FilesManager filesManager =
+				mock(com.bencodez.advancedcore.api.misc.files.FilesManager.class);
+		org.mockito.Mockito.doAnswer(invocation -> {
+			try {
+				((YamlConfiguration) invocation.getArgument(1)).save((File) invocation.getArgument(0));
+			} catch (IOException logged) {
+				// FilesManager logs a failed save and returns normally.
+			}
+			return null;
+		}).when(filesManager).editFile(
+				org.mockito.ArgumentMatchers.any(File.class),
+				org.mockito.ArgumentMatchers.any(org.bukkit.configuration.file.FileConfiguration.class));
+
+		String reference = "\\AdvancedCoreQueue/1/snapshot/" + java.util.Base64.getUrlEncoder().withoutPadding()
+				.encodeToString("Effect".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+		try (org.mockito.MockedStatic<com.bencodez.advancedcore.api.misc.files.FilesManager> files =
+				org.mockito.Mockito.mockStatic(com.bencodez.advancedcore.api.misc.files.FilesManager.class)) {
+			files.when(com.bencodez.advancedcore.api.misc.files.FilesManager::getInstance).thenReturn(filesManager);
+
+			reward.checkRewardFile();
+			// A normal reference would resolve to a new empty reward and complete as if it had been given.
+			assertTrue(reward.isGeneratedSnapshotCreated());
+			// The snapshot reference fails instead, so the queue keeps the entry for a later replay.
+			assertTrue(handler.getRewardExecutor().givePersistedQueueRewardAsync(user, reference, new RewardOptions())
+					.toCompletableFuture().isCompletedExceptionally());
+
+			assertTrue(snapshot.delete());
+			reward.checkRewardFile();
+			assertEquals(List.of("queued"), handler.getQueuedGeneratedReward("Effect", uuid).getConfig()
+					.getConfigData().getStringList("Messages"));
+		}
 	}
 
 	@Test
