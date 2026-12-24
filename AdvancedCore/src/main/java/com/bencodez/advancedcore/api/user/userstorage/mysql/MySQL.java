@@ -46,7 +46,19 @@ public class MySQL extends AbstractSqlTable {
 	private final Set<String> uuids = ConcurrentHashMap.newKeySet();
 
 	public MySQL(AdvancedCorePlugin plugin, String tableName, ConfigurationSection section) {
-		super(tableName, new MysqlConfigSpigot(section), plugin.getOptions().getDebug().isDebug(), true);
+		this(plugin, tableName, new MysqlConfigSpigot(section), plugin.getOptions().getDebug().isDebug());
+	}
+
+	/** Parse Bukkit configuration once on the owner before scheduling serial connection attempts. */
+	public static java.util.function.Supplier<MySQL> startupFactory(AdvancedCorePlugin plugin, String tableName,
+			ConfigurationSection section) {
+		MysqlConfigSpigot config = new MysqlConfigSpigot(section);
+		boolean debug = plugin.getOptions().getDebug().isDebug();
+		return () -> new MySQL(plugin, tableName, config, debug);
+	}
+
+	private MySQL(AdvancedCorePlugin plugin, String tableName, MysqlConfigSpigot config, boolean debug) {
+		super(tableName, config, debug, true);
 		this.plugin = plugin;
 
 		// Superclass connection setup must not invoke our hooks before plugin is assigned.
@@ -81,7 +93,12 @@ public class MySQL extends AbstractSqlTable {
 		// best-case uuid type for Postgres
 		sb.append(qi("uuid")).append(" ").append(bestUuidType()).append(", ");
 
-		for (UserDataKey key : plugin.getUserManager().getDataManager().getKeys()) {
+		com.bencodez.advancedcore.api.user.usercache.UserDataManager manager = plugin.getUserManager().getDataManager();
+		List<UserDataKey> keys;
+		synchronized (manager) {
+			keys = new ArrayList<>(manager.getKeys());
+		}
+		for (UserDataKey key : keys) {
 			sb.append(qi(key.getKey())).append(" ").append(normaliseTypeForDb(key.getColumnType())).append(", ");
 		}
 
