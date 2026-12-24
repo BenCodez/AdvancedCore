@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -96,6 +98,58 @@ class RewardLoaderSecurityTest {
 
 		assertTrue(reward instanceof QueuedGeneratedReward);
 		assertTrue(((QueuedGeneratedReward) reward).getAllowedUserUuids().isEmpty());
+		verify(logger).warning("Blocked standalone lookup of generated queued reward QueuedReward");
+	}
+
+	@Test
+	void rewritingItsOwnSnapshotIsNotReportedAsABlockedLookup() throws Exception {
+		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
+		RewardHandler handler = mock(RewardHandler.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+		Logger logger = mock(Logger.class);
+
+		when(plugin.getDataFolder()).thenReturn(tempDir);
+		when(plugin.getOptions()).thenReturn(options);
+		when(plugin.getLogger()).thenReturn(logger);
+		when(plugin.getRewardHandler()).thenReturn(handler);
+		org.mockito.Mockito.doReturn(new ArrayList<>()).when(handler).getRewards();
+
+		AdvancedCorePlugin.setInstance(plugin);
+		RewardLoader loader = new RewardLoader(handler, plugin);
+		java.lang.reflect.Field loaderField = RewardHandler.class.getDeclaredField("rewardLoader");
+		loaderField.setAccessible(true);
+		loaderField.set(handler, loader);
+
+		com.bencodez.advancedcore.api.misc.files.FilesManager filesManager =
+				mock(com.bencodez.advancedcore.api.misc.files.FilesManager.class);
+		org.mockito.Mockito.doAnswer(invocation -> {
+			org.bukkit.configuration.file.FileConfiguration config = invocation.getArgument(1);
+			config.save((File) invocation.getArgument(0));
+			return null;
+		}).when(filesManager).editFile(
+				org.mockito.ArgumentMatchers.any(File.class),
+				org.mockito.ArgumentMatchers.any(org.bukkit.configuration.file.FileConfiguration.class));
+
+		try (org.mockito.MockedStatic<com.bencodez.advancedcore.api.misc.files.FilesManager> files =
+				org.mockito.Mockito.mockStatic(com.bencodez.advancedcore.api.misc.files.FilesManager.class)) {
+			files.when(com.bencodez.advancedcore.api.misc.files.FilesManager::getInstance).thenReturn(filesManager);
+			for (String message : List.of("first", "second")) {
+				YamlConfiguration data = new YamlConfiguration();
+				data.set("Messages", List.of(message));
+				Reward reward = new Reward("Effect", data);
+				// Other suites replace the static plugin lookup, so set this reward's plugin directly.
+				java.lang.reflect.Field pluginField = Reward.class.getDeclaredField("plugin");
+				pluginField.setAccessible(true);
+				pluginField.set(reward, plugin);
+				reward.checkRewardFile();
+			}
+		}
+
+		YamlConfiguration saved = YamlConfiguration
+				.loadConfiguration(new File(loader.getDefaultFolder(), "DirectlyDefined/Effect.yml"));
+		assertEquals(List.of("second"), saved.getStringList("Messages"));
+		assertTrue(saved.getBoolean("DirectlyDefinedReward"));
+		verify(logger, never()).warning(org.mockito.ArgumentMatchers.anyString());
 	}
 
 	@Test

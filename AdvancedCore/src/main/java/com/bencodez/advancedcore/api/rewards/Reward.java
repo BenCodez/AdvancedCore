@@ -2145,7 +2145,7 @@ public class Reward {
 
 	@SuppressWarnings("deprecation")
 	private void setRewardFile() {
-		Reward reward = plugin.getRewardHandler().getRewardDirectlyDefined(name);
+		Reward reward = plugin.getRewardHandler().getRewardLoader().getSnapshotTarget(name);
 		ConfigurationSection section = getConfig().getConfigData();
 		reward.getConfig().setData(section);
 		reward.getConfig().getFileData().options()

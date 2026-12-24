@@ -112,6 +112,15 @@ public class RewardLoader {
 	}
 
 	public Reward getRewardDirectlyDefined(String reward) {
+		return getRewardDirectlyDefined(reward, true);
+	}
+
+	/** Resolve the file a reward writes its own snapshot to. Rewriting an existing snapshot is not a blocked lookup. */
+	Reward getSnapshotTarget(String reward) {
+		return getRewardDirectlyDefined(reward, false);
+	}
+
+	private Reward getRewardDirectlyDefined(String reward, boolean lookup) {
 		if (reward == null) {
 			reward = "";
 		}
@@ -139,7 +148,9 @@ public class RewardLoader {
 		directFolder.mkdirs();
 		File existing = new File(directFolder, reward + ".yml");
 		if (isGeneratedSnapshot(existing)) {
-			plugin.getLogger().warning("Blocked standalone lookup of generated queued reward " + reward);
+			if (lookup) {
+				plugin.getLogger().warning("Blocked standalone lookup of generated queued reward " + reward);
+			}
 			return new QueuedGeneratedReward(directFolder, reward, Collections.emptySet());
 		}
 		return new Reward(directFolder, reward);
