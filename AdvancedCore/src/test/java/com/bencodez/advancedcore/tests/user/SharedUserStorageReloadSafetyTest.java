@@ -1191,6 +1191,37 @@ class SharedUserStorageReloadSafetyTest {
     }
 
     @Test
+    void retainedManagerFlushesAgainAfterLastAdmittedContinuation() throws Exception {
+        try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
+            var fixture = operationFixture();
+            var ticket = fixture.manager.tryBeginSharedUserStorageOperation(fixture.owner);
+            var first = new CompletableFuture<Void>();
+            var last = new CompletableFuture<Void>();
+            var continued = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call -> {
+                boolean late = continued.get();
+                var save = (java.util.concurrent.CompletionStage<?>) call.callRealMethod();
+                save.whenComplete((ignored, failure) -> {
+                    var observed = late ? last : first;
+                    if (failure == null) observed.complete(null);
+                    else observed.completeExceptionally(failure);
+                });
+                return save;
+            }).when(fixture.manager).flushRetainedSharedRuntimeAsync();
+            try {
+                fixture.reload.plugin.onDisable();
+                first.get(5, TimeUnit.SECONDS);
+                ticket.withOwner(owner -> { continued.set(true); return owner; });
+                assertFalse(last.isDone());
+                ticket.complete();
+                last.get(5, TimeUnit.SECONDS);
+                assertFalse(fixture.reload.plugin.captureSharedUserStorageShutdown().cleanupPermitted());
+                verify(fixture.owner.mysql(), never()).close();
+            } finally { ticket.complete(); fixture.manager.getTimer().shutdownNow(); }
+        }
+    }
+
+    @Test
     void failedNativeRetirementCallbackCannotAuthorizeLaterPlatformCleanup() throws Exception {
         try (var mysql = org.mockito.Mockito.mockConstruction(MySQL.class)) {
             var fixture = operationFixture();

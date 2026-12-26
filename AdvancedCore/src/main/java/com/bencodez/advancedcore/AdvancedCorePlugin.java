@@ -1562,16 +1562,19 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			advancedCoreShutdownStarted = true;
             getSharedUserStorageAdmission().closeRoots(storageAdmissionAuthority);
 		}
-		if (!captureSharedUserStorageShutdown().cleanupPermitted()) {
+		var shutdown = captureSharedUserStorageShutdown();
+		if (!shutdown.cleanupPermitted()) {
 			ReloadAttempt reload = userStorageReloadAttempt, config = configReloadAttempt;
 			UserManager users = getUserStorageShutdownManager();
-			// New changes are fenced above. Save the accepted ones; only closing the owners must wait for a restart.
 			java.util.Set<UserDataManager> retained = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 			if (reload != null) retained.add(reload.manager);
 			if (config != null) retained.add(config.manager);
 			if (users != null) retained.add(users.getDataManager());
 			retained.remove(null);
-			retained.forEach(this::saveRetainedUserData);
+			// Save now even if a producer stalls. Admitted continuations may still queue changes.
+			var drained = shutdown.quiescence().toCompletableFuture();
+			if (!drained.isDone()) retained.forEach(this::saveRetainedUserData);
+			drained.whenComplete((ignored, failure) -> retained.forEach(this::saveRetainedUserData));
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			// Queue the ordered item save first; the runtime below then observes that same save.
 			saveRetainedServerData(reload, config);
