@@ -1852,7 +1852,11 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			return;
 		}
 		try {
-			setMysql(ready);
+			var admission = getSharedUserStorageAdmission();
+			admission.nativeSetup(storageAdmissionAuthority, () -> {
+				setMysql(ready);
+				if (mysql == ready) managedUserStorageProvider();
+			});
 			finishEnable();
 		} catch (RuntimeException | Error failure) {
 			if (mysql != ready) deferStartupClose(ready);

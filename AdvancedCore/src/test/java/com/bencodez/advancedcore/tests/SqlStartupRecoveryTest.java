@@ -128,6 +128,28 @@ class SqlStartupRecoveryTest {
         }
     }
 
+    @Test void recoveredProviderIsEligibleBeforeRuntimeBindingButLegacySetterIsNot() throws Exception {
+        doCallRealMethod().when(plugin).setMysql(any());
+        doCallRealMethod().when(plugin).getMysql();
+        var admission = plugin.getSharedUserStorageAdmission();
+        Field eligible = admission.getClass().getDeclaredField("eligibleProvider");
+        eligible.setAccessible(true);
+        assertTrue(start());
+        try (var tables = mockConstruction(MySQL.class)) {
+            workers.remove().run();
+            MySQL ready = tables.constructed().get(0);
+            doAnswer(call -> {
+                assertSame(ready, plugin.getMysql());
+                assertSame(ready, eligible.get(admission));
+                return null;
+            }).when(plugin).loadHook();
+            owners.remove().run();
+            verify(plugin).loadHook();
+            plugin.setMysql(mock(MySQL.class));
+            assertNull(eligible.get(admission));
+        }
+    }
+
     @Test void finalDelayRepeatsUntilLimitThenDisables() throws Exception {
         config.set("Database.AutoReconnect.RetryDelays", List.of(1, 3));
         config.set("Database.AutoReconnect.MaxRetries", 3);
