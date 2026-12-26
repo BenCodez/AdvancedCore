@@ -13,6 +13,7 @@ import com.bencodez.simpleapi.sql.data.DataValue;
 
 /** Port for the existing cache/queue owner. No parallel cache is allocated. */
 public interface UserCacheOwner {
+    default SharedUserDataRuntime.StorageAdmission storageAdmission() { return null; }
     boolean isCached(UUID uuid);
     /** True when a cached user has queued values that need a pre-transaction flush. */
     default boolean hasPendingChanges(UUID uuid) { return false; }

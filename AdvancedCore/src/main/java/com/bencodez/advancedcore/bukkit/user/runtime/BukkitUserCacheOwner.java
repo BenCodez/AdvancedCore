@@ -51,6 +51,10 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
         };
     }
 
+    @Override public com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.StorageAdmission storageAdmission() {
+        return manager.storageAdmission();
+    }
+
     @Override public synchronized void bindFlushGate(Consumer<Runnable> gate) {
         Objects.requireNonNull(gate, "gate");
         if (flushGate != null && flushGate != gate) throw new IllegalStateException("Cache owner already belongs to another runtime");
@@ -108,11 +112,11 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
         Objects.requireNonNull(backend, "backend");
         manager.bindSharedCacheInitializer(cacheInitializer);
         manager.bindSharedCacheRemovalListener(cacheRemovalListener);
-        this.backend = backend;
         BiConsumer<UUID, Runnable> perUser = userGate;
         if (perUser != null) manager.bindSharedSqlBackend(backend, flushGate, perUser,
                 exclusiveUserGate == null ? perUser : exclusiveUserGate);
         else if (flushGate != null) manager.bindSharedSqlBackend(backend, flushGate);
+        this.backend = backend;
         manager.advanceSharedUserDataNotificationGeneration();
     }
 

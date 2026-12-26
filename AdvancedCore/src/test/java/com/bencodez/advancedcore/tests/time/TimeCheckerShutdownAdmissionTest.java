@@ -214,7 +214,7 @@ class TimeCheckerShutdownAdmissionTest {
     }
 
     private static final class Fixture implements AutoCloseable {
-        final AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        final AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         final AtomicReference<Thread> calendarThread = new AtomicReference<>();
         final AtomicInteger events = new AtomicInteger();
         final ScheduledExecutorService calendar = Executors.newSingleThreadScheduledExecutor(task -> {

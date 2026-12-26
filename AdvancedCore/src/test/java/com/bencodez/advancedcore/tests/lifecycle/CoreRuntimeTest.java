@@ -33,8 +33,31 @@ import com.bencodez.advancedcore.lifecycle.AdvancedCoreLifecycle;
 import com.bencodez.simpleapi.sql.sqlite.db.SQLite;
 
 class CoreRuntimeTest {
+    @Test void pendingProducerDrainCannotAuthorizeEarlyCleanupEvenWhenPermissionIsTrue() {
+        assertUnsettledProducerRetainsCleanup(new CompletableFuture<>());
+    }
+
+    @Test void failedProducerDrainCannotAuthorizeEarlyCleanupEvenWhenPermissionIsTrue() {
+        assertUnsettledProducerRetainsCleanup(CompletableFuture.failedStage(new IllegalStateException("not drained")));
+    }
+
+    private void assertUnsettledProducerRetainsCleanup(CompletionStage<Void> drain) {
+        RuntimePlatform platform = platform();
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        var cleanupCalls = new java.util.concurrent.atomic.AtomicInteger();
+        when(platform.producerShutdown()).thenReturn(new RuntimePlatform.ProducerShutdown(drain, true));
+        when(platform.getTimer()).thenReturn(timer);
+        when(platform.beforeExecutorShutdown()).thenReturn(List.of(new Cleanup("early", cleanupCalls::incrementAndGet)));
+        when(platform.afterExecutorShutdown()).thenReturn(List.of(new Cleanup("late", cleanupCalls::incrementAndGet)));
+        try {
+            new AdvancedCoreRuntime(platform).shutdown();
+            assertEquals(0, cleanupCalls.get(), "producer drain is independent from cleanup permission");
+            assertFalse(timer.isShutdown(), "an unsettled producer retains its existing worker");
+        } finally { timer.shutdownNow(); }
+    }
+
 	@Test void bukkitRuntimeSelectsManagerStorageWorkerRatherThanPluginTimer() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = mock(UserDataManager.class);
 		ScheduledExecutorService pluginTimer = mock(ScheduledExecutorService.class);
@@ -88,7 +111,7 @@ class CoreRuntimeTest {
 	}
 
     private RuntimePlatform platform() {
-        RuntimePlatform platform = mock(RuntimePlatform.class);
+        RuntimePlatform platform = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.platform();
         // This optional native-admission signal defaults to null on real platforms.
         when(platform.admittedStorageRetirementCompletion()).thenReturn(null);
         when(platform.beforeExecutorShutdown()).thenReturn(List.of());
@@ -592,7 +615,7 @@ class CoreRuntimeTest {
     }
 
     @Test void bukkitAdapterRetainsExecutorIdentityAndLegacyNullShutdown() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
         when(plugin.getTimer()).thenReturn(timer);
         var platform = new BukkitRuntimePlatform(plugin);
@@ -602,13 +625,13 @@ class CoreRuntimeTest {
     }
 
 	@Test void bukkitAdapterRetainsStorageUntilFinalInventorySnapshotCompletes() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		FullInventoryHandler handler = mock(FullInventoryHandler.class);
 		MySQL mysql = mock(MySQL.class);
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
 		when(plugin.getFullInventoryHandler()).thenReturn(handler);
 		CompletableFuture<Void> inventoryPersistence = new CompletableFuture<>();
-		when(handler.shutdownAsync(any())).thenReturn(inventoryPersistence);
+		when(handler.prepareShutdownAsync(any())).thenReturn(inventoryPersistence);
 		when(plugin.isLoadUserData()).thenReturn(true);
 		when(plugin.getOptions()).thenReturn(options);
 		when(options.getStorageType()).thenReturn(UserStorage.MYSQL);
@@ -636,7 +659,7 @@ class CoreRuntimeTest {
 
 	@Test void failedConsumerHookCannotOvertakePendingInventoryPersistence() {
 		for (String mode : List.of("throwing", "failed", "cancelled")) {
-			AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+			AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 			FullInventoryHandler inventory = mock(FullInventoryHandler.class);
 			UserManager users = mock(UserManager.class);
 			UserDataManager manager = mock(UserDataManager.class);
@@ -650,7 +673,7 @@ class CoreRuntimeTest {
 				when(plugin.onBeforeStorageShutdown()).thenReturn(hook);
 			}
 			when(plugin.getFullInventoryHandler()).thenReturn(inventory);
-			when(inventory.shutdownAsync(any())).thenReturn(inventoryPersistence);
+			when(inventory.prepareShutdownAsync(any())).thenReturn(inventoryPersistence);
 			when(plugin.isLoadUserData()).thenReturn(true);
 			when(plugin.getLoadedUserManager()).thenReturn(users);
 			when(users.getDataManager()).thenReturn(manager);
@@ -675,7 +698,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterDefersMysqlCloseUntilSharedStorageRetires() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		MySQL mysql = mock(MySQL.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -706,7 +729,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterWaitsForPluginAdmissionHookBeforeRetiringStorage() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
 		var workerTasks = queuedStorageWorker(dataManager);
@@ -743,7 +766,7 @@ class CoreRuntimeTest {
 	}
 
 	private void assertAdmittedStorageSurvivesUnload(boolean heldCalendar, String outcome) throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = mock(UserDataManager.class);
 		UserManager successorUsers = mock(UserManager.class);
@@ -829,7 +852,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void disabledUserLoadingStillRetiresItsExistingManagerWorker() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		UserManager users = mock(UserManager.class);
 		UserDataManager manager = mock(UserDataManager.class);
 		var worker = Executors.newSingleThreadScheduledExecutor();
@@ -851,7 +874,7 @@ class CoreRuntimeTest {
 
 	@Test void bukkitAdapterRetiresStorageAfterEachPreparationFailureAndWaitsForItsCompletion() {
         for (String mode : List.of("failed", "cancelled", "throwing", "late-failed", "late-cancelled")) {
-            AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+            AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
             UserManager users = mock(UserManager.class);
             UserDataManager dataManager = mock(UserDataManager.class);
             var workerTasks = queuedStorageWorker(dataManager);
@@ -888,7 +911,7 @@ class CoreRuntimeTest {
     }
 
     @Test void bukkitAdapterRetainsBothPreparationAndStorageFailures() {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         UserManager users = mock(UserManager.class); UserDataManager dataManager = mock(UserDataManager.class);
         var preparation = new IllegalStateException("preparation failed"); var storage = new IllegalStateException("flush failed");
         when(plugin.onBeforeStorageShutdown()).thenReturn(CompletableFuture.failedFuture(preparation));
@@ -919,7 +942,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterRunsShutdownCompletionHookAfterNativeCleanup() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		List<String> order = new ArrayList<>();
 		Thread lifecycleThread = Thread.currentThread();
 		doCallRealMethod().when(plugin).onShutdownComplete(any(CompletionStage.class));
@@ -939,7 +962,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void shutdownHookReceivesActualFinalStagesAndRetainsExceptionalSettlement() throws Exception {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		when(plugin.isLoadServerData()).thenReturn(true);
 		var inventory = mock(FullInventoryHandler.class);
 		var permissions = mock(com.bencodez.advancedcore.api.permissions.PermissionHandler.class);
@@ -950,7 +973,7 @@ class CoreRuntimeTest {
 		when(plugin.getPermissionHandler()).thenReturn(permissions);
 		when(plugin.getServerDataFile()).thenReturn(data);
 		when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getLogger("test"));
-		when(inventory.shutdownAsync(any())).thenReturn(inventorySave);
+		when(inventory.prepareShutdownAsync(any())).thenReturn(inventorySave);
 		when(permissions.shutDownAsync(any())).thenReturn(permissionSave);
 		CountDownLatch admitted = new CountDownLatch(1);
 		when(data.mutateFinalData(any())).thenAnswer(call -> { admitted.countDown(); return timestampSave; });
@@ -975,7 +998,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterDoesNotRetireStorageBeforeAnAdmittedTimeTransitionDrains() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		TimeChecker checker = mock(TimeChecker.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -1009,7 +1032,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterStartsStorageRetirementWhenTimeTransitionWatchdogFires() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		TimeChecker checker = mock(TimeChecker.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -1039,7 +1062,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterClosesTheCapturedMysqlOwnerAfterConfigurationChanges() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		MySQL mysql = mock(MySQL.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -1066,7 +1089,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterClosesMysqlAndPendingOwnersAfterTerminalFlushFailure() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		MySQL mysql = mock(MySQL.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -1095,7 +1118,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterClosesOwnerAfterWatchdogCancelsQueuedRetirement() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		MySQL mysql = mock(MySQL.class);
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
@@ -1124,7 +1147,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterClosesSqliteOwnerAfterTerminalFlushFailure() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		UserManager users = mock(UserManager.class);
 		UserDataManager dataManager = mock(UserDataManager.class);
 		UserTable table = mock(UserTable.class);
@@ -1150,7 +1173,7 @@ class CoreRuntimeTest {
 	}
 
 	@Test void bukkitAdapterClosesMysqlOwnerInstalledWhileSharedReplacementCompletes() {
-		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+		AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
 		MySQL oldMysql = mock(MySQL.class);
 		MySQL replacementMysql = mock(MySQL.class);
 		UserManager users = mock(UserManager.class);

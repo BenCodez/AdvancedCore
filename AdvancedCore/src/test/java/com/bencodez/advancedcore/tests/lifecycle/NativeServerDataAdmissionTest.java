@@ -160,6 +160,32 @@ class NativeServerDataAdmissionTest {
         successor.awaitRelease();
     }
 
+    @Test void actualIncompleteDisableStillPreparesOverflowWithoutConsumerTeardown() throws Exception {
+        Fixture fixture = fixture();
+        ServerData owner = new ServerData(fixture.plugin); owner.setup();
+        when(fixture.plugin.getServerDataFile()).thenReturn(owner);
+        FullInventoryHandler inventory = new FullInventoryHandler(fixture.plugin);
+        workers.add(inventory.getTimer());
+        when(fixture.plugin.getFullInventoryHandler()).thenReturn(inventory);
+        fixture.plugin.onEnable();
+        var prepared = new CountDownLatch(1);
+        // Observe the real handler/worker publication, not a mocked lifecycle hook.
+        ServerData observed = spy(owner);
+        doAnswer(call -> { call.callRealMethod(); prepared.countDown(); return null; })
+                .when(observed).saveDataChecked();
+        when(fixture.plugin.getServerDataFile()).thenReturn(observed);
+        doReturn(new com.bencodez.advancedcore.core.platform.RuntimePlatform.ProducerShutdown(
+                new CompletableFuture<>(), false)).when(fixture.plugin).captureSharedUserStorageShutdown();
+        fixture.plugin.onDisable();
+        assertTrue(prepared.await(3, TimeUnit.SECONDS));
+        assertTrue(fixture.plugin.hasServerDataOwnership());
+        assertFalse(inventory.getTimer().isShutdown());
+        verify(fixture.plugin, never()).onBeforeStorageShutdown();
+        verify(fixture.plugin, never()).onUnLoad();
+        fixture.plugin.onDisable();
+        verify(observed, times(1)).saveDataChecked();
+    }
+
     @Test void disabledUninitializedServerDataSkipsAllFinalWritesAndAllowsSameJvmReenable() throws Exception {
         Fixture fixture = fixture();
         when(fixture.plugin.isLoadServerData()).thenReturn(false);
@@ -212,17 +238,59 @@ class NativeServerDataAdmissionTest {
                 .getLong("LastUpdated") > 0);
     }
 
+    @Test void initialEnableCannotDiscardAnUnconfirmedNativeOwner() throws Exception {
+        Fixture fixture = fixture();
+        doCallRealMethod().when(fixture.plugin).captureSharedUserStorageShutdown();
+        doCallRealMethod().when(fixture.plugin).getSharedUserStorageAdmission();
+        var admission = fixture.plugin.getSharedUserStorageAdmission();
+        var proof = AdvancedCorePlugin.class.getDeclaredField("storageAdmissionAuthority");
+        proof.setAccessible(true);
+        var unknownProvider = new Object();
+        assertThrows(IllegalStateException.class, () -> admission.nativeMutation(proof.get(fixture.plugin),
+                () -> unknownProvider, () -> { throw new IllegalStateException("unknown close"); }));
+        try {
+            assertThrows(IllegalStateException.class, fixture.plugin::onEnable);
+            verify(fixture.plugin, never()).onPreLoad();
+            assertFalse(fixture.plugin.hasServerDataOwnership());
+        } finally {
+            if (fixture.plugin.hasServerDataOwnership()) { fixture.plugin.onDisable(); fixture.awaitRelease(); }
+        }
+    }
+
+    @Test void initialEnableCannotDiscardAnExistingStorageReservation() throws Exception {
+        Fixture fixture = fixture();
+        doCallRealMethod().when(fixture.plugin).captureSharedUserStorageShutdown();
+        doCallRealMethod().when(fixture.plugin).getSharedUserStorageAdmission();
+        var admission = fixture.plugin.getSharedUserStorageAdmission();
+        var pending = admission.reserve(null);
+        try {
+            fixture.plugin.onEnable();
+            assertThrows(IllegalStateException.class, () -> fixture.plugin.getSharedUserStorageAdmission().reserve(null),
+                    "first file admission cannot lose existing storage custody");
+        } finally {
+            pending.abort(); fixture.plugin.onDisable(); fixture.awaitRelease();
+        }
+    }
+
     @Test void successfulShutdownAllowsSameInstanceReenableAndDuplicateDisableStaysInert() throws Exception {
         Fixture plugin = fixture();
+        doCallRealMethod().when(plugin.plugin).captureSharedUserStorageShutdown();
+        doCallRealMethod().when(plugin.plugin).getSharedUserStorageAdmission();
         ServerData owner = new ServerData(plugin.plugin);
         owner.setup();
         when(plugin.plugin.getServerDataFile()).thenReturn(owner);
         for (int generation = 0; generation < 2; generation++) {
             plugin.plugin.onEnable();
             assertTrue(plugin.plugin.hasServerDataOwnership());
+            var admission = plugin.plugin.getSharedUserStorageAdmission();
+            var bootstrap = assertDoesNotThrow(() -> admission.reserve(null), "new enable must admit fresh storage bootstrap");
+            bootstrap.abort();
             plugin.plugin.onDisable();
             plugin.awaitRelease();
             assertFalse(plugin.plugin.hasServerDataOwnership());
+            assertThrows(IllegalStateException.class, () -> admission.reserve(null));
+            assertThrows(IllegalStateException.class, () -> admission.reserveClose(null),
+                    "released generation cannot admit another native retirement");
             plugin.plugin.onDisable();
         }
         verify(plugin.plugin, times(2)).onPreLoad();
@@ -234,6 +302,8 @@ class NativeServerDataAdmissionTest {
 
 	@Test void shutdownAdmissionDoesNotWaitForConsumerReplayMonitor() throws Exception {
 		Fixture fixture = fixture();
+        doCallRealMethod().when(fixture.plugin).captureSharedUserStorageShutdown();
+        doCallRealMethod().when(fixture.plugin).getSharedUserStorageAdmission();
 		CountDownLatch monitorHeld = new CountDownLatch(1);
 		CountDownLatch releaseMonitor = new CountDownLatch(1);
 		Thread holder = new Thread(() -> {
@@ -488,7 +558,7 @@ class NativeServerDataAdmissionTest {
     private Fixture fixture() { return fixture(directory); }
 
     private Fixture fixture(Path dataDirectory) {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         initializeLifecycleLock(plugin);
         when(plugin.isLoadServerData()).thenReturn(true);
         Server server = mock(Server.class);

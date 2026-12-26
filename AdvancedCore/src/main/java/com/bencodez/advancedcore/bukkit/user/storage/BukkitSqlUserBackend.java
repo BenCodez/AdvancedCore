@@ -40,6 +40,7 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
     private final Object sqliteOperations = new Object();
     private final Object mysqlSchemaOperations = new Object();
     private final AtomicBoolean open = new AtomicBoolean(true);
+    private volatile UserDataManager registeredSchemaOwner;
     private volatile String reconciledMysqlSchemaSignature = "";
 
     public BukkitSqlUserBackend(AdvancedCorePlugin plugin) {
@@ -253,6 +254,16 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
         }
     }
 
+    /** Bind registered keys to the manager whose shared route owns this backend. */
+    public final void bindRegisteredSchemaOwner(UserDataManager manager) {
+        Objects.requireNonNull(manager, "manager");
+        synchronized (mysqlSchemaOperations) {
+            if (registeredSchemaOwner != null && registeredSchemaOwner != manager)
+                throw new IllegalStateException("SQL schema already belongs to another data manager");
+            registeredSchemaOwner = manager;
+        }
+    }
+
     /**
      * Captures a snapshot of the currently registered user data schema under the
      * registration lock to ensure consistency during concurrent key additions.
@@ -260,7 +271,8 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
      * @return the schema derived from registered user data keys
      */
     private SqlUserSchema registeredSchema() {
-        UserDataManager dataManager = plugin.getUserManager().getDataManager();
+        UserDataManager captured = registeredSchemaOwner;
+        UserDataManager dataManager = captured == null ? plugin.getUserManager().getDataManager() : captured;
         List<UserDataKey> keys;
         synchronized (dataManager) {
             keys = new ArrayList<>(dataManager.getKeys());

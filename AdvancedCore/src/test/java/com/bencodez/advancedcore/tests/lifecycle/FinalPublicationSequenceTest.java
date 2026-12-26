@@ -26,7 +26,7 @@ class FinalPublicationSequenceTest {
     }
 
     private void verifySequence(boolean failInventory) throws Exception {
-        AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         when(plugin.isLoadServerData()).thenReturn(true);
         FullInventoryHandler inventory = mock(FullInventoryHandler.class);
         PermissionHandler permissions = mock(PermissionHandler.class);
@@ -39,7 +39,7 @@ class FinalPublicationSequenceTest {
         var timestampSave = new CompletableFuture<Void>();
         var permissionSave = new CompletableFuture<Void>();
         List<String> started = new CopyOnWriteArrayList<>();
-        when(inventory.shutdownAsync(any())).thenAnswer(call -> {
+        when(inventory.prepareShutdownAsync(any())).thenAnswer(call -> {
             call.getArgument(0, Executor.class).execute(() -> started.add("inventory"));
             return inventorySave;
         });

@@ -51,7 +51,7 @@ class CoreRuntimeAdmittedRetirementTest {
         CompletableFuture<Void> preparation = new CompletableFuture<>();
         FullInventoryHandler inventory = mock(FullInventoryHandler.class);
         when(fixture.plugin.getFullInventoryHandler()).thenReturn(inventory);
-        when(inventory.shutdownAsync(any())).thenReturn(preparation);
+        when(inventory.prepareShutdownAsync(any())).thenReturn(preparation);
         CountDownLatch occupied = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch preparationTimeout = new CountDownLatch(1);
@@ -770,7 +770,7 @@ class CoreRuntimeAdmittedRetirementTest {
     }
 
     private final class Fixture {
-        final AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class);
+        final AdvancedCorePlugin plugin = com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture.plugin();
         final UserManager users = mock(UserManager.class);
         final UserDataManager manager = new UserDataManager(plugin);
         final SqlUserBackend backend = mock(SqlUserBackend.class);

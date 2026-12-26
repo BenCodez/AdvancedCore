@@ -9,8 +9,21 @@ import java.util.function.LongSupplier;
 
 /** Supplies existing executor owners and platform cleanup without exposing game APIs. */
 public interface RuntimePlatform {
+    /** Actual producer drain is distinct from permission to perform platform cleanup. */
+    record ProducerShutdown(CompletionStage<Void> quiescence, boolean cleanupPermitted) {
+        public ProducerShutdown { Objects.requireNonNull(quiescence, "quiescence"); }
+    }
+
+    /** Optional storage-operation capability; old platform implementations keep their lifecycle. */
+    default ProducerShutdown producerShutdown() {
+        return new ProducerShutdown(CompletableFuture.completedStage(null), true);
+    }
+
     /** One shared monotonic remaining-time budget, measured from entry into disable. */
     default void beginShutdown(LongSupplier remainingNanos) { }
+
+    /** Independent overflow preparation must run even when producer cleanup is forbidden. */
+    default void prepareOverflowShutdown() { }
 
     record Cleanup(String name, Runnable action) {
         public Cleanup {

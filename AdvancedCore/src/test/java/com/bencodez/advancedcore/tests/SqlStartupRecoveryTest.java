@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import com.bencodez.advancedcore.AdvancedCorePlugin;
 import com.bencodez.advancedcore.api.user.UserStorage;
 import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
+import com.bencodez.advancedcore.tests.lifecycle.StorageProducerFixture;
 import com.bencodez.simpleapi.sql.mysql.ConnectionManager;
 import com.bencodez.simpleapi.sql.mysql.DbType;
 import java.lang.reflect.Field;
@@ -22,7 +23,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class SqlStartupRecoveryTest {
-    private final AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
+    private final AdvancedCorePlugin plugin = StorageProducerFixture.deepPlugin();
     private final YamlConfiguration config = new YamlConfiguration();
     private final ArrayDeque<Runnable> workers = new ArrayDeque<>(), owners = new ArrayDeque<>();
     private final List<Long> delays = new ArrayList<>();
@@ -127,6 +128,28 @@ class SqlStartupRecoveryTest {
         }
     }
 
+    @Test void recoveredProviderIsEligibleBeforeRuntimeBindingButLegacySetterIsNot() throws Exception {
+        doCallRealMethod().when(plugin).setMysql(any());
+        doCallRealMethod().when(plugin).getMysql();
+        var admission = plugin.getSharedUserStorageAdmission();
+        Field eligible = admission.getClass().getDeclaredField("eligibleProvider");
+        eligible.setAccessible(true);
+        assertTrue(start());
+        try (var tables = mockConstruction(MySQL.class)) {
+            workers.remove().run();
+            MySQL ready = tables.constructed().get(0);
+            doAnswer(call -> {
+                assertSame(ready, plugin.getMysql());
+                assertSame(ready, eligible.get(admission));
+                return null;
+            }).when(plugin).loadHook();
+            owners.remove().run();
+            verify(plugin).loadHook();
+            plugin.setMysql(mock(MySQL.class));
+            assertNull(eligible.get(admission));
+        }
+    }
+
     @Test void finalDelayRepeatsUntilLimitThenDisables() throws Exception {
         config.set("Database.AutoReconnect.RetryDelays", List.of(1, 3));
         config.set("Database.AutoReconnect.MaxRetries", 3);
@@ -210,6 +233,7 @@ class SqlStartupRecoveryTest {
             }).when(pending).close();
             when(plugin.isLoadUserData()).thenReturn(true);
             doReturn(null).when(plugin).getLoadedUserManager();
+            doCallRealMethod().when(plugin).captureSharedUserStorageShutdown();
             doReturn(null).when(plugin).getNativeUserStorageOwner();
             doReturn(null).when(plugin).getMysql();
             var platform = new com.bencodez.advancedcore.bukkit.runtime.BukkitRuntimePlatform(plugin);
