@@ -38,6 +38,15 @@ public interface UserCacheOwner {
     default void bindUserGate(BiConsumer<UUID, Runnable> gate) {}
     default void bindBackend(SqlUserBackend backend) {}
 
+    /**
+     * Optional paired-publication preparation. A prepared commit must not call
+     * consumer code or allocate routes; use admission.preparedCommit to fence its
+     * writer, single invocation and publication lifetime. Null preserves legacy binding, executed
+     * after the native publisher returns while the storage writer is still held.
+     */
+    default Runnable prepareBackendBinding(SqlUserBackend backend, SharedUserDataRuntime.BindingAdmission admission) { return null; }
+
+
     default void bindLifecycle(SqlUserBackend backend, Consumer<Runnable> gate) {
         bindFlushGate(gate);
         bindBackend(backend);

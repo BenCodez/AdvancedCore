@@ -116,6 +116,25 @@ public final class BukkitUserCacheOwner implements UserCacheOwner {
         manager.advanceSharedUserDataNotificationGeneration();
     }
 
+    @Override public synchronized Runnable prepareBackendBinding(SqlUserBackend replacement,
+            com.bencodez.advancedcore.core.user.runtime.SharedUserDataRuntime.BindingAdmission admission) {
+        admission.validatePreparation(replacement);
+        if (!(replacement instanceof com.bencodez.advancedcore.bukkit.user.storage.BukkitSqlUserBackend nativeBackend))
+            throw new IllegalArgumentException("Paired native publication requires a Bukkit native backend");
+        manager.bindSharedCacheInitializer(cacheInitializer);
+        manager.bindSharedCacheRemovalListener(cacheRemovalListener);
+        Consumer<Runnable> global = Objects.requireNonNull(flushGate, "lifecycle is not bound");
+        BiConsumer<UUID, Runnable> perUser = userGate == null ? (uuid, operation) -> global.accept(operation) : userGate;
+        BiConsumer<UUID, Runnable> exclusive = exclusiveUserGate == null ? perUser : exclusiveUserGate;
+        Runnable routeCommit = manager.prepareSharedSqlBackendBinding(admission, replacement,
+                nativeBackend.nativeStorageOwner(), global, perUser, exclusive);
+        return admission.preparedCommit(() -> {
+            backend = replacement;
+            routeCommit.run();
+            manager.advanceSharedUserDataNotificationGeneration();
+        });
+    }
+
     private Consumer<Runnable> cacheGate(UUID uuid) {
         BiConsumer<UUID, Runnable> perUser = userGate;
         if (perUser != null && uuid != null) {

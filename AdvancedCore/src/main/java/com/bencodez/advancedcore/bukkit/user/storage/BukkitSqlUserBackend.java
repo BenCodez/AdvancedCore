@@ -36,6 +36,7 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
     private final UserStorage storageType;
 	private final MySQL mysql;
 	private final UserTable table;
+    private final AdvancedCorePlugin.UserStorageOwner nativeOwner;
     private final Object sqliteOperations = new Object();
     private final Object mysqlSchemaOperations = new Object();
     private final AtomicBoolean open = new AtomicBoolean(true);
@@ -53,6 +54,7 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
 			this.table = plugin.getSQLiteUserTable();
 			if (table == null) throw new IllegalStateException("Bukkit SQLite user storage is unavailable");
 		}
+        nativeOwner = new AdvancedCorePlugin.UserStorageOwner(storageType, mysql, table);
     }
 
 	/**
@@ -66,7 +68,12 @@ public final class BukkitSqlUserBackend implements SqlUserBackend {
 		this.storageType = Objects.requireNonNull(storageType, "storageType");
 		this.mysql = storageType == UserStorage.MYSQL ? Objects.requireNonNull(mysql, "mysql") : null;
 		this.table = storageType == UserStorage.SQLITE ? Objects.requireNonNull(table, "table") : null;
+        nativeOwner = new AdvancedCorePlugin.UserStorageOwner(storageType, this.mysql, this.table);
 	}
+
+    /** Immutable physical owner prepared with this backend, before native publication. */
+    public AdvancedCorePlugin.UserStorageOwner nativeStorageOwner() { return nativeOwner; }
+
 
     @Override public UserStorage storageType() { return storageType; }
 
