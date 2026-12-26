@@ -496,17 +496,23 @@ public class FullInventoryHandler {
 			if (requireRunning && shuttingDown.get()) return CompletableFuture.failedFuture(
 					new IllegalStateException("Final inventory publication owns pending overflow"));
 			reservations = new HashMap<>(replayOverflowReservations);
-            if (!terminal && shuttingDown.get() && shutdownPreparationFailed
-                    && reservations.values().stream().anyMatch(input -> input.submissionReturned != null))
-                return CompletableFuture.failedStage(new IllegalStateException("Rejected terminal input still owns persistence"));
-			if (!terminal) reservations.values().removeIf(input -> input.submissionReturned != null);
-			submissions = CompletableFuture.allOf(reservations.values().stream()
-					.filter(input -> input.submissionReturned != null)
-					.map(input -> input.submissionReturned).toArray(CompletableFuture<?>[]::new));
+			// Typed lambdas can link ReservedOverflow after the plugin JAR has closed, even for an empty map.
+			var pending = new ArrayList<CompletableFuture<Boolean>>();
+			for (var it = reservations.values().iterator(); it.hasNext();) {
+				var submitted = it.next().submissionReturned;
+				if (submitted == null) continue;
+				if (terminal) pending.add(submitted);
+				else if (shuttingDown.get() && shutdownPreparationFailed)
+					return CompletableFuture.failedStage(new IllegalStateException("Rejected terminal input still owns persistence"));
+				else it.remove();
+			}
+			submissions = CompletableFuture.allOf(pending.toArray(CompletableFuture<?>[]::new));
 			if (submissions.isDone()) {
 				// Rejection can remove the live entry after the local snapshot was copied.
-				reservations.values().removeIf(input -> input.submissionReturned != null
-						&& !Boolean.TRUE.equals(input.submissionReturned.getNow(false)));
+				for (var it = reservations.values().iterator(); it.hasNext();) {
+					var submitted = it.next().submissionReturned;
+					if (submitted != null && !Boolean.TRUE.equals(submitted.getNow(false))) it.remove();
+				}
 				if (serverData == null || serverData.getData() == null) {
 					if (shuttingDown.get() && !shutdownFileRequired && items.isEmpty() && reservations.isEmpty())
 						return CompletableFuture.completedStage(null);
@@ -531,7 +537,13 @@ public class FullInventoryHandler {
 			try {
 				reservations.keySet().forEach(id -> overflowPublications.computeIfPresent(id,
 						(key, count) -> count == 1 ? null : count - 1));
-				if (failure == null) reservations.forEach(this::promoteReservedOverflowLocked);
+				// A method reference links ReservedOverflow even for an empty map.
+				// After plugin disable the loader may already have closed its JAR.
+				if (failure == null) {
+					for (Entry<String, ReservedOverflow> entry : reservations.entrySet()) {
+						promoteReservedOverflowLocked(entry.getKey(), entry.getValue());
+					}
+				}
 			} finally { deliveryLock.writeLock().unlock(); }
 			if (failure == null) reservations.keySet().forEach(id -> completeReplayOverflow(id, null));
 		});

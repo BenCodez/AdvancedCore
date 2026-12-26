@@ -27,6 +27,30 @@ import com.bencodez.simpleapi.sql.data.DataValueInt;
 
 class UserDataManagerCacheCleanupThreadingTest {
 	@Test
+	void cacheRemovalAfterLookupDoesNotInvalidateTheCapturedReference() throws Exception {
+		UserDataManager manager = new UserDataManager(mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS));
+		manager.getTimer().shutdownNow();
+		UUID uuid = UUID.randomUUID();
+		UserDataCache cache = mock(UserDataCache.class);
+		when(cache.hasCache()).thenReturn(true);
+		ConcurrentHashMap<UUID, UserDataCache> entries = new ConcurrentHashMap<>() {
+			@Override
+			public UserDataCache get(Object key) {
+				// Model cleanup immediately after the lookup without relying on thread timing.
+				return super.remove(key);
+			}
+		};
+		entries.put(uuid, cache);
+		java.lang.reflect.Field field = UserDataManager.class.getDeclaredField("userDataCache");
+		field.setAccessible(true);
+		field.set(manager, entries);
+
+		assertTrue(manager.isCached(uuid));
+		assertFalse(manager.isCached(uuid));
+		verify(cache).hasCache();
+	}
+
+	@Test
 	void noServerCaptureSkipsBukkitOnlinePlayerLookup() throws Exception {
 		AdvancedCorePlugin plugin = mock(AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
 		UserDataManager manager = new UserDataManager(plugin);

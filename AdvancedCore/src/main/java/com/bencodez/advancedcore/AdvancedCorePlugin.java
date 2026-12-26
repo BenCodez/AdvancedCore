@@ -97,6 +97,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 	private com.bencodez.advancedcore.lifecycle.ServerDataOwnership serverDataOwnership;
 	private volatile boolean advancedCoreShutdownStarted;
 	private boolean advancedCoreEnableStarted;
+	private SqlStartupRecovery sqlStartup;
 	private boolean serverDataStartupRejected;
 
 	/** Native file admission also covers consumer hooks that read ServerData early. */
@@ -1031,7 +1032,13 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		getUserManager();
 		permissionHandler = new PermissionHandler(this);
 
-		loadConfig(true);
+		if (sqlStartup == null) {
+			loadConfig(true);
+		} else {
+			// Configuration was loaded before the worker opened this pool. Never open a second one.
+			if (mysql == null) throw new IllegalStateException("SQL user storage is not ready");
+			bindSharedUserRuntime();
+		}
 
 		skullCacheHandler = new SkullCacheHandler(getOptions().getSkullLoadDelay()) {
 
@@ -1574,6 +1581,7 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			return;
 		}
 		try {
+			cancelSqlStartup();
 			if (serverDataOwnership != null) serverDataOwnership.beginShutdown(startedNanos);
 			closePlayerPresence();
 		} finally {
@@ -1799,6 +1807,61 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 
 		onPreLoad();
 
+		if (!deferSqlStartup()) finishEnable();
+	}
+
+	private boolean deferSqlStartup() {
+		if (!loadUserData || getOptions().getYmlConfig() == null) return false;
+		ConfigurationSection data = getOptions().getYmlConfig().getData();
+		if (data == null || !"MYSQL".equalsIgnoreCase(data.getString("DataStorage", ""))
+				|| !data.getBoolean("Database.AutoReconnect.Enabled", false)) return false;
+
+		getOptions().load(this);
+		if (getOptions().getStorageType() != UserStorage.MYSQL) return false;
+		getUserManager(); // Initialize keys on the platform owner before schema preparation.
+		String table = getName() + "_Users";
+		ConfigurationSection database = data.getConfigurationSection("Database");
+		BukkitScheduler scheduler = getBukkitScheduler();
+		sqlStartup = new SqlStartupRecovery(database.getConfigurationSection("AutoReconnect"), getTimer(),
+				task -> scheduler.runTask(this, task), MySQL.startupFactory(this, table, database),
+				this::completeSqlStartup, () -> getServer().getPluginManager().disablePlugin(this), getLogger());
+		sqlStartup.start();
+		return true;
+	}
+
+	private void cancelSqlStartup() {
+		SqlStartupRecovery startup = sqlStartup;
+		sqlStartup = null;
+		if (startup != null) deferStartupClose(startup.cancelAndTakePending());
+	}
+
+	// BukkitRuntimePlatform drains this queue in its tracked asynchronous owner-close stage.
+	private void deferStartupClose(MySQL unpublished) {
+		if (unpublished == null) return;
+		synchronized (pendingNativeUserStorageCloseLock) {
+			pendingNativeUserStorageCloses.add(new NativeUserStorageClose(unpublished, null));
+		}
+	}
+
+	private void completeSqlStartup(MySQL ready) {
+		if (!isEnabled() || sqlStartup == null) {
+			deferStartupClose(ready);
+			return;
+		}
+		try {
+			setMysql(ready);
+			finishEnable();
+		} catch (RuntimeException | Error failure) {
+			if (mysql != ready) deferStartupClose(ready);
+			getLogger().severe("Could not finish plugin initialization after opening SQL user storage.");
+			getServer().getPluginManager().disablePlugin(this);
+			throw failure;
+		} finally {
+			sqlStartup = null;
+		}
+	}
+
+	private void finishEnable() {
 		ActionBarManager actionBarManager = new ActionBarManager(this);
 		ActionBar.setManager(actionBarManager);
 
@@ -1808,16 +1871,44 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 		ValueRequest.initializeInputMethodChanger(
 				"&7Input method not working? [Text=\"&e[Change Input Method]\",hover=\"&eClick to change your input method\",command=\"/av inputmethod\"]");
 
-		try {
-			dialogService = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
-			dialogService.register();
-		} catch (Exception e) {
-			debug("Failed to register UniDialogService, dialogs will not work");
-			debug(e);
-		}
+		registerDialogs(AdvancedCorePlugin.class.getClassLoader());
 		getRewardHandler().checkSubRewards();
 		getRewardHandler().checkDirectlyDefinedRewardFiles();
 		getRewardHandler().getRewardEligibility().bootstrapOnlinePlayers();
+	}
+
+	private void registerDialogs(ClassLoader loader) {
+		dialogService = null;
+		UniDialogService candidate = null;
+		try {
+			// Older SimpleAPI builds can register an incompatible listener without throwing.
+			if (!hasDialogEvent(loader, "io.papermc.paper.event.player.PlayerCustomClickEvent")
+					&& !hasDialogEvent(loader, "org.bukkit.event.player.PlayerCustomClickEvent")) {
+				return;
+			}
+			candidate = new UniDialogService(this, getName().toLowerCase() + "_dialogs");
+			candidate.register();
+			dialogService = candidate;
+		} catch (Exception | LinkageError failure) {
+			if (candidate != null) {
+				try {
+					candidate.unregister();
+				} catch (Exception | LinkageError cleanup) {
+					if (cleanup != failure) failure.addSuppressed(cleanup);
+				}
+			}
+			debug("Failed to register UniDialogService, dialogs will not work");
+			debug(failure);
+		}
+	}
+
+	private static boolean hasDialogEvent(ClassLoader loader, String name) {
+		try {
+			loader.loadClass(name);
+			return true;
+		} catch (ClassNotFoundException | LinkageError unavailable) {
+			return false;
+		}
 	}
 
 	/**

@@ -203,4 +203,16 @@ class JavascriptPlaceholderBinderTest {
                 () -> bind("if ( %name%", ignored -> "Ben", bindings::put));
         assertTrue(bindings.isEmpty());
     }
+
+    @Test
+    void syntaxErrorsKeepTheirMessageWithoutRhinoExceptions() {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> bind("if ( %name%", ignored -> "Ben", (key, value) -> { }));
+        assertEquals("Unable to safely parse JavaScript containing placeholders: "
+                + "missing ) after condition (AdvancedCore#1)", failure.getMessage());
+        // Rhino's own exceptions load its interpreter, which packaged plugins may leave out.
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            assertFalse(cause instanceof org.mozilla.javascript.RhinoException, cause.toString());
+        }
+    }
 }

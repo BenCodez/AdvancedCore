@@ -13,6 +13,8 @@ import java.util.regex.Pattern;
 import org.bukkit.OfflinePlayer;
 import org.mozilla.javascript.CompilerEnvirons;
 import org.mozilla.javascript.Context;
+import org.mozilla.javascript.ErrorReporter;
+import org.mozilla.javascript.EvaluatorException;
 import org.mozilla.javascript.Parser;
 import org.mozilla.javascript.ast.AstRoot;
 import org.mozilla.javascript.ast.Comment;
@@ -306,6 +308,28 @@ public final class JavascriptPlaceholderBinder {
         }
     }
 
+    /**
+     * Reports syntax errors without Rhino's own exceptions. Those load its interpreter
+     * to describe a script stack, which this parse-only use never has.
+     */
+    private static final class SyntaxErrors implements ErrorReporter {
+        @Override
+        public void warning(String message, String sourceName, int line, String lineSource, int lineOffset) {
+            // The default reporter also ignores warnings outside an active Rhino context.
+        }
+
+        @Override
+        public void error(String message, String sourceName, int line, String lineSource, int lineOffset) {
+            throw new IllegalArgumentException(message + " (" + sourceName + "#" + line + ")");
+        }
+
+        @Override
+        public EvaluatorException runtimeError(String message, String sourceName, int line, String lineSource,
+                int lineOffset) {
+            throw new IllegalArgumentException(message + " (" + sourceName + "#" + line + ")");
+        }
+    }
+
     private static final class JavascriptContexts {
         private final List<LiteralRange> strings = new ArrayList<>();
         private final List<Range> regexes = new ArrayList<>();
@@ -320,7 +344,7 @@ public final class JavascriptPlaceholderBinder {
                 environs.setRecordingLocalJsDocComments(true);
                 environs.setRecoverFromErrors(false);
 
-                AstRoot root = new Parser(environs).parse(source, "AdvancedCore", 1);
+                AstRoot root = new Parser(environs, new SyntaxErrors()).parse(source, "AdvancedCore", 1);
                 JavascriptContexts contexts = new JavascriptContexts();
                 root.visit(node -> {
                     int start = node.getAbsolutePosition();
