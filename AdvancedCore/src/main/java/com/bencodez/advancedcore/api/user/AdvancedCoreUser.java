@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Effect;
@@ -1574,8 +1575,8 @@ public class AdvancedCoreUser {
 				releaseOfflineReward(rewardEntry);
 			}
 		}
-		plugin.getLogger().warning("Could not deliver queued offline reward for " + getPlayerName()
-				+ "; it will be retried: " + failure.getMessage());
+		plugin.getLogger().log(Level.WARNING, "Could not deliver queued offline reward for " + getPlayerName()
+				+ "; it will be retried", failure);
 	}
 
 	private void releaseOfflineReward(String rewardEntry) {
@@ -1673,8 +1674,8 @@ public class AdvancedCoreUser {
 		if (eligibilityDeferred) {
 			plugin.debug("Queued timed reward remains deferred by player eligibility for " + getPlayerName());
 		} else {
-			plugin.getLogger().warning("Could not deliver queued timed reward for " + getPlayerName()
-					+ "; it will be retried: " + failure.getMessage());
+			plugin.getLogger().log(Level.WARNING, "Could not deliver queued timed reward for " + getPlayerName()
+					+ "; it will be retried", failure);
 		}
 	}
 

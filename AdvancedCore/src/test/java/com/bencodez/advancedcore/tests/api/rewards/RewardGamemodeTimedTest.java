@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
@@ -737,6 +738,7 @@ class RewardGamemodeTimedTest {
             assertEquals(1, fixture.scheduledMillis.size(), "eligibility must reuse the fallback instead of adding a retry timer");
             verify(fixture.delayed, times(1)).scheduleWithFixedDelay(any(Runnable.class), eq(10L), eq(10L), eq(TimeUnit.SECONDS));
             verify(fixture.logger, never()).warning(anyString());
+            verify(fixture.logger, never()).log(eq(Level.WARNING), startsWith("Could not deliver queued timed reward"), any(Throwable.class));
         }
     }
 
@@ -1227,7 +1229,7 @@ class RewardGamemodeTimedTest {
             assertEquals(1, fixture.attempts.get());
             assertEquals(retryTime, fixture.user.getTimedRewards().get(retryKey));
             assertEquals(2, fixture.scheduledMillis.size(), "ordinary failure keeps one original and one retry timer");
-            verify(fixture.logger).warning(startsWith("Could not deliver queued timed reward"));
+            verify(fixture.logger).log(eq(Level.WARNING), startsWith("Could not deliver queued timed reward"), any(Throwable.class));
         }
     }
 
