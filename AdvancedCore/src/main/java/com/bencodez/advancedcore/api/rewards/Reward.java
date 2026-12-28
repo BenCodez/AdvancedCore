@@ -21,6 +21,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
@@ -323,8 +324,9 @@ public class Reward {
 		if (RewardEligibility.isConfigured(plugin, getConfig().getConfigData())) {
 			return giveRewardUserAsync(user, placeholders, new RewardOptions().setCheckTimed(false));
 		}
-		return giveInjectedRewardsAsync(user, placeholders, 0, new ReplayState(null), getRewardName(),
-				UUID.randomUUID().toString());
+		ReplayState replayState = new ReplayState(null);
+		return replayState.reportCommandFailure(giveInjectedRewardsAsync(user, placeholders, 0, replayState, getRewardName(),
+				UUID.randomUUID().toString()), placeholders);
 	}
 
 	// Compatibility bridge for internal callers/tests that only carry replay path
@@ -374,7 +376,8 @@ public class Reward {
 				// completes. Bind the parent's registry first so that child checkpoint
 				// cannot later be resumed against a shifted parent ordinal.
 				replayState.setRegistryFingerprint(replayKey, registryFingerprint);
-				return invokeInjectionAsync(inject, user, placeholders, replayState, injectionKey, occurrenceId, eligibilityOptions);
+				return continueAfterThrownCommand(replayState,
+						invokeInjectionAsync(inject, user, placeholders, replayState, injectionKey, occurrenceId, eligibilityOptions));
 			})
 					.thenCompose(result -> {
 						if (inject.isAddAsPlaceholder() && result != null) addPlaceholder(inject, result, placeholders);
@@ -448,8 +451,9 @@ public class Reward {
 	// have a single reward checkpoint.
 	private CompletionStage<Void> giveInjectedRewardsAsync(AdvancedCoreUser user,
 			HashMap<String, String> placeholders, int completedStages) {
-		return giveInjectedRewardsAsync(user, placeholders, completedStages, new ReplayState(null), getRewardName(),
-				UUID.randomUUID().toString());
+		ReplayState replayState = new ReplayState(null);
+		return replayState.reportCommandFailure(giveInjectedRewardsAsync(user, placeholders, completedStages, replayState, getRewardName(),
+				UUID.randomUUID().toString()), placeholders);
 	}
 
 	/** Details the last durably safe replay checkpoint when an async chain fails. */
@@ -528,6 +532,11 @@ public class Reward {
 			return occurrenceId;
 		}
 		return occurrenceId + ":" + digest(replayKey);
+	}
+
+	/** Whether this dispatch is the outermost one, so replayStateFor will create its state. */
+	static boolean startsReplay(RewardOptions options) {
+		return options.getAsyncReplayState() == null && ACTIVE_REPLAY_STATE.get() == null;
 	}
 
 	/** Obtains one shared replay state for a group of nested dispatches. */
@@ -650,6 +659,7 @@ public class Reward {
 			List<String> expandedCommands,
 			ReplayState replayState, String activeKey,
 			BiFunction<String, Integer, CompletionStage<Void>> dispatch) {
+		AtomicReference<Throwable> thrown = new AtomicReference<>();
 		if (replayState == null || activeKey == null) {
 			if (commandTemplates == null || commandTemplates.isEmpty()) return CompletableFuture.completedFuture(null);
 			if (expandedCommands == null || expandedCommands.size() != commandTemplates.size()) {
@@ -660,9 +670,10 @@ public class Reward {
 			for (int index = 0; index < expandedCommands.size(); index++) {
 				String command = expandedCommands.get(index);
 				int commandIndex = index;
-				sequence = sequence.thenCompose(ignored -> dispatch.apply(command, commandIndex));
+				sequence = sequence.thenCompose(ignored -> collectThrownCommand(plugin, replayState, thrown,
+						dispatch.apply(command, commandIndex)));
 			}
-			return sequence;
+			return failWithThrownCommand(sequence, thrown);
 		}
 		String storageKey = replaySequenceKey(REPLAY_COMMAND_PREFIX, activeKey,
 				lane == null ? "commands" : lane);
@@ -710,13 +721,59 @@ public class Reward {
 			String command = commands.get(index);
 			int completedCount = index + 1;
 			int commandIndex = index;
-			sequence = sequence.thenCompose(ignored -> dispatch.apply(command, commandIndex)).thenCompose(ignored -> {
+			sequence = sequence.thenCompose(ignored -> collectThrownCommand(plugin, replayState, thrown,
+					dispatch.apply(command, commandIndex))).thenCompose(ignored -> {
 				recordReplayMetadata(placeholders, replayState, storageKey, String.valueOf(completedCount));
 				return replayState == null ? CompletableFuture.completedFuture(null)
 						: replayState.persistCheckpointAsync(plugin, placeholders);
 			});
 		}
-		return sequence;
+		return failWithThrownCommand(sequence, thrown);
+	}
+
+	/**
+	 * A live reward has no queue entry to retry from, so the rest of it is still
+	 * given after a command throws, and the caller gets the failure at the end.
+	 * Queued rewards stop there and retry. Commands that were never dispatched
+	 * stop both.
+	 */
+	private static CompletionStage<Void> collectThrownCommand(AdvancedCorePlugin plugin, ReplayState replayState,
+			AtomicReference<Throwable> thrown, CompletionStage<Void> dispatched) {
+		if (replayState == null || replayState.hasCheckpointConsumer()) return dispatched;
+		return dispatched.exceptionallyCompose(failure -> {
+			Throwable cause = thrownCommand(failure);
+			if (cause == null) return CompletableFuture.failedFuture(failure);
+			plugin.getLogger().warning("A reward command failed; continuing with the rest of the reward: " + cause);
+			if (!thrown.compareAndSet(null, cause) && thrown.get() != cause) thrown.get().addSuppressed(cause);
+			return CompletableFuture.completedFuture(null);
+		});
+	}
+
+	private static CompletionStage<Void> failWithThrownCommand(CompletionStage<Void> sequence,
+			AtomicReference<Throwable> thrown) {
+		return sequence.thenCompose(ignored -> thrown.get() == null ? CompletableFuture.completedFuture(null)
+				: CompletableFuture.failedFuture(thrown.get()));
+	}
+
+	/** Bukkit reports every exception thrown by a command as a CommandException. */
+	private static Throwable thrownCommand(Throwable failure) {
+		Throwable cause = failure;
+		while ((cause instanceof java.util.concurrent.CompletionException || cause instanceof RewardReplayFailure)
+				&& cause.getCause() != null) {
+			cause = cause.getCause();
+		}
+		return cause instanceof org.bukkit.command.CommandException ? cause : null;
+	}
+
+	/** Lets a live reward go on after a step whose command threw; the outermost dispatch reports it. */
+	public static <T> CompletionStage<T> continueAfterThrownCommand(ReplayState replayState, CompletionStage<T> step) {
+		if (replayState == null || replayState.hasCheckpointConsumer()) return step;
+		return step.exceptionallyCompose(failure -> {
+			Throwable cause = thrownCommand(failure);
+			if (cause == null) return CompletableFuture.failedFuture(failure);
+			replayState.recordCommandFailure(cause);
+			return CompletableFuture.completedFuture(null);
+		});
 	}
 
 	/** Freezes one nested reward list before any child side effect is dispatched. */
@@ -1150,6 +1207,7 @@ public class Reward {
 		private boolean livePlayerVanished;
 		private Consumer<ReplayCheckpoint> checkpointConsumer;
 		private String queueReplayKey;
+		private Throwable commandFailure;
 		private ReplayState(Map<String, Integer> initial) { this(initial, null, false); }
 		private ReplayState(Map<String, Integer> initial, Map<String, String> initialFingerprints,
 				boolean legacyCheckpoint) {
@@ -1215,6 +1273,23 @@ public class Reward {
 		}
 		private synchronized void applyLivePlayerState(RewardOptions options) {
 			if (livePlayerStateSet) options.captureLivePlayerState(livePlayerOnline, livePlayerVanished);
+		}
+		private synchronized void recordCommandFailure(Throwable failure) {
+			if (commandFailure == null) commandFailure = failure;
+			else if (commandFailure != failure) commandFailure.addSuppressed(failure);
+		}
+		/** Called by the dispatch that created this state, after all nested rewards finished. */
+		CompletionStage<Void> reportCommandFailure(CompletionStage<Void> given, HashMap<String, String> placeholders) {
+			return given.handle((ignored, failure) -> failure).thenCompose(failure -> {
+				Throwable command;
+				synchronized (this) { command = commandFailure; }
+				if (failure != null) {
+					if (command != null) failure.addSuppressed(command);
+					return CompletableFuture.failedFuture(failure);
+				}
+				return command == null ? CompletableFuture.completedFuture(null)
+						: CompletableFuture.failedFuture(new RewardReplayFailure(this, placeholders, command));
+			});
 		}
 		private synchronized boolean hasCheckpointConsumer() {
 			return checkpointConsumer != null;
@@ -1465,7 +1540,12 @@ public class Reward {
 		CompletableFuture<Object> combined = new CompletableFuture<>();
 		result.whenComplete((value, failure) -> {
 			user.endAsyncActionCollection(actionCollection).whenComplete((ignored, actionFailure) -> {
-			if (failure != null) combined.completeExceptionally(failure);
+			// A thrown command can be continued past, so it must not hide a failed player action.
+			if (failure != null && actionFailure != null && failure != actionFailure
+					&& thrownCommand(failure) != null) {
+				actionFailure.addSuppressed(failure);
+				combined.completeExceptionally(actionFailure);
+			} else if (failure != null) combined.completeExceptionally(failure);
 			else if (actionFailure != null) combined.completeExceptionally(actionFailure);
 			else combined.complete(value);
 			});
@@ -1985,6 +2065,7 @@ public class Reward {
 		// queued reward or its durable replay checkpoint.
 		HashMap<String, String> placeholders = phs == null ? new HashMap<>() : new HashMap<>(phs);
 		RewardOptions deliveryOptions = rewardOptions.copyForDispatch();
+		boolean outermost = startsReplay(deliveryOptions);
 		ReplayState replayState = replayStateFor(deliveryOptions);
 		deliveryOptions.setAsyncReplayState(replayState);
 		List<RewardInject> orderedRewards = orderedInjectedRewards();
@@ -2017,10 +2098,12 @@ public class Reward {
 			deliveryOptions.addPlaceholder("__AdvancedCoreAsyncReplayKey", queuedReplayKey);
 			placeholders.put("__AdvancedCoreAsyncReplayKey", queuedReplayKey);
 		}
-		return requestOnServerThread(user,
+		CompletionStage<Void> given = requestOnServerThread(user,
 				() -> prepareAndGiveRewardUserAsync(user, placeholders, deliveryOptions, replayState, stableReplayKey,
-						stableOccurrenceId, registryFingerprint, !orderedRewards.isEmpty()))
-				.exceptionallyCompose(failure -> {
+						stableOccurrenceId, registryFingerprint, !orderedRewards.isEmpty()));
+		// Before the deferral below, so a reward that moved to the queue is not reported as failed.
+		if (outermost) given = replayState.reportCommandFailure(given, placeholders);
+		return given.exceptionallyCompose(failure -> {
 					if (!isPlayerEligibilityDeferred(failure)) return CompletableFuture.failedFuture(failure);
 					RewardReplayFailure replayFailure = findReplayFailure(failure);
 					if (replayFailure != null) deliveryOptions.withPlaceHolder(replayFailure.getReplayPlaceholders());

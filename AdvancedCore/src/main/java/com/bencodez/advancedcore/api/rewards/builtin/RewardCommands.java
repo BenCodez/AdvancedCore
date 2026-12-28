@@ -85,7 +85,9 @@ public final class RewardCommands {
                         () -> String.valueOf(ThreadLocalRandom.current().nextInt(min, max + 1)));
                 if (number == null) return CompletableFuture.completedFuture(null);
                 String command = section.getString("Command", "").replace("%number%", number);
-                return MiscUtils.getInstance().executeConsoleCommandsAsync(user.getPlayerName(), command, placeholders)
+                // The rest of a live reward can still use %Number% after the command threw.
+                return Reward.continueAfterThrownCommand(Reward.currentReplayState(), MiscUtils.getInstance()
+                        .executeConsoleCommandsAsync(user.getPlayerName(), command, placeholders))
                         .thenApply(ignored -> number);
             }
         }.asPlaceholder("Number").priority(100).validator(new RewardInjectValidator() {
@@ -260,14 +262,14 @@ public final class RewardCommands {
 						: CompletableFuture.completedFuture(null);
 				// Validate the player before any mixed-section side effect, then preserve
 				// the established console-before-player command order.
-				return availability.thenCompose(ignored -> consoleCommands.isEmpty()
+				return availability.thenCompose(ignored -> Reward.continueAfterThrownCommand(replayState, consoleCommands.isEmpty()
 						&& !Reward.hasReplayCommandSnapshot(placeholders, "console", replayState, replayKey)
 						? CompletableFuture.completedFuture(null)
 						: replayState == null && eligibilityGuard == null
 								? MiscUtils.getInstance().executeConsoleCommandsAsync(user.getPlayerName(), consoleCommands,
 										placeholders, stagger)
 								: MiscUtils.getInstance().executeConsoleCommandsAsync(user.getPlayerName(), consoleCommands,
-										placeholders, stagger, eligibilityGuard, replayState, replayKey))
+										placeholders, stagger, eligibilityGuard, replayState, replayKey)))
 						.thenCompose(ignored -> replayState == null && eligibilityGuard == null
 								? user.preformCommandAsync(userCommands, placeholders)
 								: user.preformCommandAsync(userCommands, placeholders, eligibilityGuard, replayState, replayKey))
