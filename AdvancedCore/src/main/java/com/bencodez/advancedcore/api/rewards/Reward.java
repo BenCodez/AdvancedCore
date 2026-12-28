@@ -1032,7 +1032,8 @@ public class Reward {
 
 	/** Placeholders to queue with this reward, without markers copied from another reward. */
 	public HashMap<String, String> ownReplayPlaceholders(RewardOptions options) {
-		if (options.getAsyncReplayKey() != null || options.getAsyncReplayState() != null) {
+		if (options.getAsyncReplayKey() != null || options.getAsyncReplayState() != null
+				|| options.getAsyncReplayCheckpointConsumer() != null) {
 			return new HashMap<>(options.getPlaceholders());
 		}
 		// Before delivery starts, only this reward's chance can have been decided.
@@ -1727,8 +1728,10 @@ public class Reward {
 						() -> evaluateLiveRewardDecision(user, stableOptions, snapshot)))
 				.thenCompose(decision -> continueOffServerThread(
 						() -> finishRewardAsync(user, stableOptions, decision)))
-				.exceptionallyCompose(failure -> CompletableFuture.failedFuture(isDurableReplay(stableOptions)
-						&& hasApprovedReplayChance(stableOptions) && savesOwnReplaySnapshot(stableOptions)
+				.exceptionallyCompose(failure -> CompletableFuture.failedFuture(
+						// A nested reward's won chance is in the shared state that its parent saves.
+						stableOptions.getAsyncReplayCheckpointConsumer() != null
+						&& hasApprovedReplayChance(stableOptions)
 						? replayFailureWithSnapshot(stableOptions, failure) : failure));
 	}
 
@@ -1760,12 +1763,6 @@ public class Reward {
 			if (current instanceof PlayerEligibilityDeferredException) return true;
 		}
 		return false;
-	}
-
-	/** A nested reward's won chance is already in the shared state that its parent saves. */
-	private boolean savesOwnReplaySnapshot(RewardOptions options) {
-		return options.getAsyncReplayCheckpointConsumer() != null
-				|| RewardEligibility.isConfigured(plugin, getConfig().getConfigData());
 	}
 
 	private String chanceReplayKey(RewardOptions options) {

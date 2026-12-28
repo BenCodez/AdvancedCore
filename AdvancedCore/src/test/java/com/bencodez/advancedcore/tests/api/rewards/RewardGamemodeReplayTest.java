@@ -330,11 +330,15 @@ class RewardGamemodeReplayTest {
     }
 
     /** A child that fails after winning its chance must not replace its parent's saved placeholders. */
-    @Test void failedChildKeepsItsChanceAndTheParentPlaceholders() throws Exception {
+    @Test void failedChildKeepsItsChanceAndTheParentPlaceholders() throws Exception { failedChildScenario(false); }
+
+    @Test void failedChildWithGameModesKeepsItsChanceAndTheParentPlaceholders() throws Exception { failedChildScenario(true); }
+
+    private void failedChildScenario(boolean gameModes) throws Exception {
         try (NestedFixture fixture = new NestedFixture();
                 var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
             Reward parent = fixture.reward("FailingParent", false);
-            Reward child = fixture.reward("FailingChild", false);
+            Reward child = fixture.reward("FailingChild", gameModes);
             child.getConfig().getConfigData().set("Chance", 50);
             AtomicInteger rolls = winOnlyTheFirstRoll(utility);
             com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
@@ -398,6 +402,26 @@ class RewardGamemodeReplayTest {
                 return CompletableFuture.completedFuture(null);
             }
         }.alwaysForceNoData();
+    }
+
+    /** Older queue entries can hold their own progress markers without a replay key. */
+    @Test void deferredEntryWithoutAReplayKeyKeepsItsOwnMarkers() throws Exception {
+        try (NestedFixture fixture = new NestedFixture()) {
+            Reward reward = fixture.reward("OlderEntry", false);
+            String marker = "__advancedcore_replay_nested_list_older";
+            fixture.user.addOfflineRewards(reward, new HashMap<>(), new RewardOptions().setCheckTimed(false));
+            ArrayList<String> queued = fixture.stored("OfflineRewards");
+            queued.set(0, queued.get(0).split("%placeholders%", 2)[0] + "%placeholders%"
+                    + ArrayUtils.makeString(new HashMap<>(java.util.Map.of(marker, "2", "payload", "retained"))));
+            fixture.persisted.put("OfflineRewards", queued);
+            when(fixture.plugin.getOptions().isPauseRewards()).thenReturn(true);
+
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, fixture.stored("OfflineRewards").size());
+            assertEquals("2", ArrayUtils.fromString(fixture.stored("OfflineRewards").get(0)
+                    .split("%placeholders%", 2)[1]).get(marker));
+        }
     }
 
     /** A delayed child is a new delivery: its own chance must be rolled when it is due. */
