@@ -460,8 +460,7 @@ public class Reward {
 		@Getter private final HashMap<String, String> replayPlaceholders;
 
 		private RewardReplayFailure(ReplayState replayState, HashMap<String, String> replayPlaceholders, Throwable cause) {
-			super("Asynchronous reward replay failed after a completed asynchronous reward stage",
-					cause);
+			super("Asynchronous reward replay failed", cause);
 			this.replayState = replayState;
 			this.completedInjectionCount = replayState.highestCompletedCount();
 			HashMap<String, String> placeholders = new HashMap<>(replayPlaceholders);

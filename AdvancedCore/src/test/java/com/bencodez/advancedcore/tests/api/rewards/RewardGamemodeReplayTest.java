@@ -17,6 +17,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
@@ -185,6 +186,7 @@ class RewardGamemodeReplayTest {
         boolean retryable = reason == QueuedDeferral.REQUIREMENT;
         boolean providerFailure = reason == QueuedDeferral.REQUIREMENT_FAILURE;
         boolean nativeRejection = reason == QueuedDeferral.NATIVE_REJECTION;
+        IllegalStateException providerException = new IllegalStateException("Synthetic requirement failure");
         try (NestedFixture fixture = new NestedFixture();
                 var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
             fixture.defaults.set("DefaultRewardGameModes", List.of("SURVIVAL"));
@@ -214,7 +216,7 @@ class RewardGamemodeReplayTest {
                     new com.bencodez.advancedcore.api.rewards.injectedrequirement.RequirementInject("AfterChance") {
                 @Override public boolean onRequirementRequest(Reward current, AdvancedCoreUser user,
                         ConfigurationSection data, RewardOptions options) {
-                    if (providerFailure && !allowRequirement.get()) throw new IllegalStateException("Synthetic requirement failure");
+                    if (providerFailure && !allowRequirement.get()) throw providerException;
                     if (nativeRejection && !allowRequirement.get()) rejectNative.set(true);
                     return !retryable || allowRequirement.get();
                 }
@@ -238,6 +240,14 @@ class RewardGamemodeReplayTest {
                 options.setAsyncReplayOccurrenceId(UUID.randomUUID().toString());
                 fixture.user.addOfflineRewards(reward, placeholders, options);
                 fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            }
+            if (providerFailure) {
+                String warning = "Could not deliver queued " + (timed ? "timed" : "offline") + " reward";
+                var loggedFailure = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+                verify(fixture.plugin.getLogger()).log(eq(Level.WARNING), startsWith(warning), loggedFailure.capture());
+                Throwable cause = loggedFailure.getValue();
+                while (cause != null && cause != providerException) cause = cause.getCause();
+                assertSame(providerException, cause, "The published warning must preserve the underlying cause");
             }
             String queue = timed ? "TimedRewards" : "OfflineRewards";
             assertEquals(1, rolls.get());
