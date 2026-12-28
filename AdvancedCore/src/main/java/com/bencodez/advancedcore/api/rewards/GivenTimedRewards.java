@@ -70,6 +70,8 @@ final class GivenTimedRewards {
 				Files.writeString(file, lines, StandardCharsets.UTF_8, StandardOpenOption.CREATE,
 						StandardOpenOption.APPEND);
 			} catch (IOException | RuntimeException failure) {
+				// Kept for the next write. The new line ends a line this one may have left unfinished.
+				synchronized (this) { unwritten.insert(0, "\n" + lines); }
 				report(failure);
 			}
 		}

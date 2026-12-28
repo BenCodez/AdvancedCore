@@ -249,6 +249,24 @@ class SharedTimedRewardsTest {
         assertEquals(List.of(), database);
     }
 
+    @Test void failedWriteIsRepeatedLater() throws Exception {
+        Path folder = folders.resolve("survival");
+        Files.writeString(folder, "not a folder");
+        Server survival = new Server("survival");
+        String first = UUID.randomUUID().toString();
+        String second = UUID.randomUUID().toString();
+        survival.handler.rememberGivenTimedReward(first);
+        survival.runWrites();
+        Files.delete(folder);
+
+        survival.handler.rememberGivenTimedReward(second);
+        survival.runWrites();
+
+        Server restarted = new Server("survival");
+        assertTrue(restarted.handler.wasTimedRewardGiven(first));
+        assertTrue(restarted.handler.wasTimedRewardGiven(second));
+    }
+
     /** Rewards can finish on the server thread, which must not wait for the disk. */
     @Test void givenListIsWrittenInTheBackgroundOrAtShutdown() throws Exception {
         Server survival = new Server("survival");
