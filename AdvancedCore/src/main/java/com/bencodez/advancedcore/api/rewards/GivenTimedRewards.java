@@ -30,7 +30,9 @@ final class GivenTimedRewards {
 	private final Logger logger;
 	/** Occurrence to the time it was given, oldest first. */
 	private final Map<String, Long> given = new LinkedHashMap<>();
-	private boolean failureReported;
+	private final StringBuilder unwritten = new StringBuilder();
+	private final Object fileLock = new Object();
+	private volatile boolean failureReported;
 
 	GivenTimedRewards(Path file, Logger logger) {
 		this.file = file;
@@ -46,16 +48,30 @@ final class GivenTimedRewards {
 		}
 	}
 
+	/** Only changes memory, because rewards can finish on the server thread. {@link #write()} saves it. */
 	synchronized void add(String occurrence) {
 		long now = System.currentTimeMillis();
 		if (given.putIfAbsent(occurrence, now) != null) return;
 		forgetOld();
-		try {
-			Files.createDirectories(file.getParent());
-			Files.writeString(file, now + " " + occurrence + "\n", StandardCharsets.UTF_8, StandardOpenOption.CREATE,
-					StandardOpenOption.APPEND);
-		} catch (IOException | RuntimeException failure) {
-			report(failure);
+		unwritten.append(now).append(' ').append(occurrence).append('\n');
+	}
+
+	/** Appends what was added since the last call, without making {@link #add} wait for the disk. */
+	void write() {
+		synchronized (fileLock) {
+			String lines;
+			synchronized (this) {
+				if (unwritten.isEmpty()) return;
+				lines = unwritten.toString();
+				unwritten.setLength(0);
+			}
+			try {
+				Files.createDirectories(file.getParent());
+				Files.writeString(file, lines, StandardCharsets.UTF_8, StandardOpenOption.CREATE,
+						StandardOpenOption.APPEND);
+			} catch (IOException | RuntimeException failure) {
+				report(failure);
+			}
 		}
 	}
 

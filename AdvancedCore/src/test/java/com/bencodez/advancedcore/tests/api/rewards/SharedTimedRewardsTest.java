@@ -21,6 +21,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
 import org.bukkit.entity.Player;
@@ -56,6 +57,7 @@ class SharedTimedRewardsTest {
     private final class Server {
         private final String name;
         private final List<Runnable> timers = new ArrayList<>();
+        private final List<Runnable> writes = new ArrayList<>();
         private final RewardHandler handler;
         private final AdvancedCoreUser user;
         /** What this server loaded earlier, or null to read the database. */
@@ -84,6 +86,7 @@ class SharedTimedRewardsTest {
             when(delayed.schedule(any(Runnable.class), anyLong(), any())).thenAnswer(call -> {
                 timers.add(call.getArgument(0)); return null;
             });
+            doAnswer(call -> { writes.add(call.getArgument(0)); return null; }).when(delayed).execute(any());
             AdvancedCorePlugin.setInstance(plugin);
             handler = new RewardHandler(plugin) {
                 @Override public ScheduledExecutorService getDelayedTimer() { return delayed; }
@@ -126,6 +129,10 @@ class SharedTimedRewardsTest {
 
         private void runTimers() {
             List<Runnable> due = new ArrayList<>(timers); timers.clear(); due.forEach(Runnable::run);
+        }
+
+        private void runWrites() {
+            List<Runnable> due = new ArrayList<>(writes); writes.clear(); due.forEach(Runnable::run);
         }
     }
 
@@ -188,6 +195,7 @@ class SharedTimedRewardsTest {
         survival.delay("a", past());
         ArrayList<String> old = new ArrayList<>(database);
         survival.runTimers();
+        survival.runWrites();
         database = old;
 
         Server restarted = new Server("survival");
@@ -225,6 +233,7 @@ class SharedTimedRewardsTest {
         assertEquals(false, survival.handler.wasTimedRewardGiven(old));
         assertEquals(List.of(now + " " + recent), Files.readAllLines(file));
         survival.handler.rememberGivenTimedReward(old);
+        survival.runWrites();
         assertTrue(new Server("survival").handler.wasTimedRewardGiven(old));
     }
 
@@ -234,9 +243,35 @@ class SharedTimedRewardsTest {
         survival.delay("a", past());
 
         survival.runTimers();
+        survival.runWrites();
 
         assertEquals(List.of("survival a"), given);
         assertEquals(List.of(), database);
+    }
+
+    /** Rewards can finish on the server thread, which must not wait for the disk. */
+    @Test void givenListIsWrittenInTheBackgroundOrAtShutdown() throws Exception {
+        Server survival = new Server("survival");
+        Path file = folders.resolve("survival").resolve("GivenTimedRewards.txt");
+        survival.delay("a", past());
+        survival.runTimers();
+        assertEquals(false, Files.exists(file));
+        assertEquals(1, survival.writes.size());
+
+        survival.handler.shutdown(1, TimeUnit.SECONDS);
+        assertEquals(1, Files.readAllLines(file).size());
+        survival.runWrites();
+        assertEquals(1, Files.readAllLines(file).size(), "written only once");
+    }
+
+    @Test void givenListIsWrittenBeforeADeferredShutdownCompletes() throws Exception {
+        Server survival = new Server("survival");
+        survival.delay("a", past());
+        survival.runTimers();
+
+        survival.handler.beginShutdown().toCompletableFuture().get(10, TimeUnit.SECONDS);
+
+        assertEquals(1, Files.readAllLines(folders.resolve("survival").resolve("GivenTimedRewards.txt")).size());
     }
 
     @Test void failedRewardIsStillOwnedAfterARestart() {

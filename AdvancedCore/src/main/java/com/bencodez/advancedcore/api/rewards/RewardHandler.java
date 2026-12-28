@@ -90,7 +90,10 @@ public class RewardHandler {
     @Getter
     private ScheduledExecutorService delayedTimer = new ScheduledThreadPoolExecutor(1,
             com.bencodez.advancedcore.core.runtime.AdvancedCoreRuntime.daemonThreads("AdvancedCore-DelayedRewards")) {
-        @Override protected void terminated() { delayedTimerTermination.complete(null); }
+        @Override protected void terminated() {
+            try { writeGivenTimedRewards(); }
+            finally { delayedTimerTermination.complete(null); }
+        }
     };
 
     public RewardHandler(AdvancedCorePlugin plugin) {
@@ -364,6 +367,7 @@ public class RewardHandler {
             Thread.currentThread().interrupt();
         } finally {
             delayedTimer.shutdownNow();
+            writeGivenTimedRewards();
         }
     }
 
@@ -392,8 +396,23 @@ public class RewardHandler {
         return givenTimedRewards;
     }
 
+    /** Shutdown can drop a queued write, so both ways to shut down finish it here. */
+    private void writeGivenTimedRewards() {
+        GivenTimedRewards given;
+        synchronized (this) { given = givenTimedRewards; }
+        if (given != null) given.write();
+    }
+
     /** Remembers for 30 days, also over restarts, that this server gave a timed reward. */
-    public void rememberGivenTimedReward(String occurrence) { givenTimedRewards().add(occurrence); }
+    public void rememberGivenTimedReward(String occurrence) {
+        GivenTimedRewards given = givenTimedRewards();
+        given.add(occurrence);
+        try {
+            getDelayedTimer().execute(given::write);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            given.write(); // Only while the plugin is disabling.
+        }
+    }
 
     public boolean wasTimedRewardGiven(String occurrence) { return givenTimedRewards().contains(occurrence); }
 
