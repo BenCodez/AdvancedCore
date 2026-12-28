@@ -100,8 +100,6 @@ public class AdvancedCoreUserTest {
 		data = mock(UserData.class);
 		rewardHandler = mock(RewardHandler.class, org.mockito.Mockito.withSettings().useConstructor(plugin));
 		org.mockito.Mockito.doCallRealMethod().when(rewardHandler).admitPersistedReplayCheck();
-		org.mockito.Mockito.doCallRealMethod().when(rewardHandler).scheduleTimedCheck(any(), any(),
-				org.mockito.ArgumentMatchers.anyLong());
 		delayedTimer = mock(ScheduledExecutorService.class);
 		MySQL mysql = mock(MySQL.class);
 

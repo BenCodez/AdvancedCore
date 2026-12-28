@@ -82,7 +82,6 @@ public class RewardHandler {
         }
     }
 
-    private final Set<String> timedChecks = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final CompletableFuture<Void> delayedTimerTermination = new CompletableFuture<>();
     private final CompletionStage<Void> delayedTimerRetirement = delayedTimerTermination.minimalCompletionStage();
     @Getter
@@ -380,20 +379,6 @@ public class RewardHandler {
      */
     @Deprecated
     public void startup() {
-    }
-
-    /** Schedules a timed reward check unless one with the same key is already waiting. */
-    public void scheduleTimedCheck(String key, Runnable check, long delayMillis) {
-        if (!timedChecks.add(key)) return;
-        try {
-            getDelayedTimer().schedule(() -> {
-                timedChecks.remove(key);
-                check.run();
-            }, delayMillis, TimeUnit.MILLISECONDS);
-        } catch (RuntimeException rejected) {
-            timedChecks.remove(key);
-            throw rejected;
-        }
     }
 
     public void updateReward(Configuration data, String path, RewardOptions rewardOptions) {

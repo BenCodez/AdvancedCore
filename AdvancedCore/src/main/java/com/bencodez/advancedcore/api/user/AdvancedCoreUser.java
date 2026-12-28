@@ -2754,12 +2754,18 @@ public class AdvancedCoreUser {
 			delay = 0;
 		}
 		delay += 500;
-		plugin.getRewardHandler().scheduleTimedCheck(getUUID() + "/" + time, this::checkDelayedTimedRewards, delay);
+		plugin.getRewardHandler().getDelayedTimer().schedule(new Runnable() {
+
+			@Override
+			public void run() {
+				checkDelayedTimedRewards();
+			}
+		}, delay, TimeUnit.MILLISECONDS);
 	}
 
 	/**
 	 * Timers are lost at a restart while their rewards stay stored. Called at login
-	 * to start them again.
+	 * to start them again. A second timer is harmless, a check claims each reward once.
 	 */
 	public void resumeTimedRewards() {
 		// Servers can share a MySQL database, and a stored reward does not say which

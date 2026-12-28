@@ -114,7 +114,6 @@ class TimedRewardResumeTest {
 
         user.resumeTimedRewards();
         user.resumeTimedRewards();
-        assertEquals(1, checks.size(), "a second login must not add another timer");
         runChecks();
         user.resumeTimedRewards();
         runChecks();
@@ -133,13 +132,21 @@ class TimedRewardResumeTest {
         assertEquals(List.of(), given);
     }
 
-    @Test void loginKeepsATimerThisServerAlreadyHas() {
-        pending(UserStorage.SQLITE, System.currentTimeMillis() + MINUTE);
-        user.loadTimedDelayedTimer(user.getTimedRewards().values().iterator().next());
+    /** A bulk command adds rewards through a user that only sees its own snapshot. */
+    @Test void loginIsNotBlockedByATimerThatReadsAnOldSnapshot() {
+        long time = System.currentTimeMillis() - 1000;
+        pending(UserStorage.SQLITE, time);
+        AdvancedCoreUser bulk = new AdvancedCoreUser(plugin, UUID.fromString(user.getUUID()), "Voter");
+        UserData snapshot = mock(UserData.class);
+        when(snapshot.getStringList(anyString(), any(UserDataFetchMode.class))).thenReturn(new ArrayList<>());
+        bulk.setData(snapshot);
+        bulk.loadTimedDelayedTimer(time);
 
         user.resumeTimedRewards();
+        runChecks();
 
-        assertEquals(1, checks.size());
+        assertEquals(List.of("Voter"), given);
+        assertEquals(List.of(), stored);
     }
 
     @Test void sharedDatabaseIsLeftToTheServerThatOwnsTheReward() {
