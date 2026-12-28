@@ -179,6 +179,300 @@ class RewardGamemodeReplayTest {
         queuedRequirementChanceScenario(false, QueuedDeferral.REQUIREMENT_FAILURE, false);
     }
 
+    @Test void offlineEffectFailureKeepsTheWonChance() throws Exception { failedEffectChanceScenario(false, false, false); }
+
+    @Test void offlineEffectFailureKeepsTheWonChanceAcrossHandlerReplacement() throws Exception {
+        failedEffectChanceScenario(false, true, false);
+    }
+
+    @Test void timedEffectFailureKeepsTheWonChance() throws Exception { failedEffectChanceScenario(true, false, false); }
+
+    @Test void timedEffectFailureKeepsTheWonChanceAcrossHandlerReplacement() throws Exception {
+        failedEffectChanceScenario(true, true, false);
+    }
+
+    @Test void firstEffectFailureKeepsTheWonChance() throws Exception { failedEffectChanceScenario(false, true, true); }
+
+    /** No game mode is configured: a retry must finish the won reward instead of rolling again. */
+    private void failedEffectChanceScenario(boolean timed, boolean restart, boolean failFirst) throws Exception {
+        try (NestedFixture fixture = new NestedFixture();
+                var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
+            Reward reward = fixture.reward("FailedEffectChance", false);
+            reward.getConfig().getConfigData().set("Chance", 50);
+            AtomicInteger rolls = new AtomicInteger(), prefix = new AtomicInteger(), remainder = new AtomicInteger();
+            var random = mock(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS);
+            utility.when(com.bencodez.advancedcore.api.misc.MiscUtils::getInstance).thenReturn(random);
+            doAnswer(call -> rolls.incrementAndGet() == 1).when(random).checkChance(50, 100);
+            com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            var fail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            IllegalStateException original = new IllegalStateException("Synthetic effect failure");
+            if (!failFirst) fixture.handler.addInjectedReward(
+                    effect("Prefix", prefix, fixture.mode, GameMode.SURVIVAL, true, null).alwaysForceNoData());
+            fixture.handler.addInjectedReward(new RewardInject("Failing") {
+                @Override public boolean supportsAsyncRequest() { return true; }
+                @Override public Object onRewardRequest(Reward current, AdvancedCoreUser user,
+                        ConfigurationSection data, HashMap<String, String> placeholders) {
+                    if (fail.get()) throw original;
+                    return null;
+                }
+            }.alwaysForceNoData());
+            fixture.handler.addInjectedReward(
+                    effect("Remainder", remainder, fixture.mode, GameMode.SURVIVAL, true, null).alwaysForceNoData());
+            String queue = timed ? "TimedRewards" : "OfflineRewards";
+            if (timed) {
+                HashMap<String, String> placeholders = new HashMap<>();
+                placeholders.put("payload", "retained");
+                fixture.user.setTimedRewards(new HashMap<>(java.util.Map.of("FailedEffectChance%placeholders%"
+                        + ArrayUtils.makeString(placeholders), System.currentTimeMillis() - 1_000)));
+                fixture.user.checkDelayedTimedRewards();
+            } else {
+                fixture.user.addOfflineRewards(reward, new HashMap<>(), new RewardOptions().setCheckTimed(false));
+                fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            }
+            assertEquals(1, rolls.get());
+            assertEquals(0, remainder.get());
+            assertEquals(1, fixture.stored(queue).size(), "the unfinished reward must stay queued");
+            var logged = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+            verify(fixture.plugin.getLogger()).log(eq(Level.WARNING), anyString(), logged.capture());
+            Throwable root = logged.getValue();
+            while (root.getCause() != null) root = root.getCause();
+            assertSame(original, root);
+
+            fail.set(false);
+            if (restart) {
+                fixture.restart();
+                com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            }
+            if (timed) {
+                HashMap<String, Long> due = fixture.user.getTimedRewards(); // Skip the retry delay.
+                due.replaceAll((entry, time) -> System.currentTimeMillis() - 1_000);
+                fixture.user.setTimedRewards(due);
+                fixture.user.checkDelayedTimedRewards();
+            } else fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, rolls.get(), "a won chance must not be rolled again");
+            assertEquals(failFirst ? 0 : 1, prefix.get(), "completed effects must not run again");
+            assertEquals(1, remainder.get(), "the rest of the won reward must be given");
+            assertTrue(fixture.stored(queue).isEmpty());
+        }
+    }
+
+    /** Placeholders of a queued parent must not hand its won chance to another queued reward. */
+    @Test void childQueuedWithParentPlaceholdersRollsItsOwnChance() throws Exception { inheritedMarkerScenario(placeholders -> null); }
+
+    @Test void childQueuedWithNewOptionsRollsItsOwnChance() throws Exception { inheritedMarkerScenario(placeholders -> new RewardOptions()); }
+
+    @Test void childQueuedWithCopiedParentOptionsRollsItsOwnChance() throws Exception {
+        inheritedMarkerScenario(placeholders -> new RewardOptions().withPlaceHolder(placeholders));
+    }
+
+    private void inheritedMarkerScenario(
+            java.util.function.Function<HashMap<String, String>, RewardOptions> childOptions) throws Exception {
+        try (NestedFixture fixture = new NestedFixture();
+                var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
+            Reward parent = fixture.reward("ChanceParent", false);
+            parent.getConfig().getConfigData().set("Chance", 50);
+            Reward child = fixture.reward("QueuedChild", false);
+            child.getConfig().getConfigData().set("Chance", 10);
+            var random = mock(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS);
+            utility.when(com.bencodez.advancedcore.api.misc.MiscUtils::getInstance).thenReturn(random);
+            doReturn(true).when(random).checkChance(50, 100);
+            doReturn(false).when(random).checkChance(10, 100);
+            com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            AtomicInteger childEffects = new AtomicInteger();
+            fixture.handler.addInjectedReward(new RewardInject("QueueChild") {
+                @Override public boolean supportsAsyncRequest() { return true; }
+                @Override public Object onRewardRequest(Reward current, AdvancedCoreUser user,
+                        ConfigurationSection data, HashMap<String, String> placeholders) {
+                    if (current == child) childEffects.incrementAndGet();
+                    else user.addOfflineRewards(child, placeholders, childOptions.apply(placeholders));
+                    return null;
+                }
+            }.alwaysForceNoData());
+            RewardOptions options = new RewardOptions().setCheckTimed(false);
+            options.setAsyncReplayKey("ChanceParent");
+            fixture.user.addOfflineRewards(parent, new HashMap<>(), options);
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(1, fixture.stored("OfflineRewards").size(), "only the child must be queued");
+
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            verify(random).checkChance(10, 100);
+            assertEquals(0, childEffects.get(), "a lost chance must not give the child");
+            assertTrue(fixture.stored("OfflineRewards").isEmpty());
+        }
+    }
+
+    /** A child that won its chance but waits for a game mode keeps that result under its own name. */
+    @Test void childDeferredWithCopiedParentPlaceholdersKeepsItsWonChance() throws Exception {
+        try (NestedFixture fixture = new NestedFixture();
+                var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
+            Reward parent = fixture.reward("DeferringParent", false);
+            Reward child = fixture.reward("DeferredChild", true);
+            child.getConfig().getConfigData().set("Chance", 50);
+            AtomicInteger rolls = winOnlyTheFirstRoll(utility);
+            com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            AtomicInteger childEffects = new AtomicInteger();
+            fixture.handler.addInjectedReward(nestedChild(parent, child, childEffects,
+                    placeholders -> new RewardOptions().setCheckTimed(false).withPlaceHolder(placeholders)));
+            fixture.mode.set(GameMode.CREATIVE);
+            queueParent(fixture, parent, new HashMap<>());
+            assertEquals(1, rolls.get());
+            assertEquals(0, childEffects.get());
+
+            fixture.mode.set(GameMode.SURVIVAL);
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, rolls.get(), "a won chance must not be rolled again");
+            assertEquals(1, childEffects.get());
+            assertTrue(fixture.stored("OfflineRewards").isEmpty());
+        }
+    }
+
+    /** A child that fails after winning its chance must not replace its parent's saved placeholders. */
+    @Test void failedChildKeepsItsChanceAndTheParentPlaceholders() throws Exception { failedChildScenario(false); }
+
+    @Test void failedChildWithGameModesKeepsItsChanceAndTheParentPlaceholders() throws Exception { failedChildScenario(true); }
+
+    private void failedChildScenario(boolean gameModes) throws Exception {
+        try (NestedFixture fixture = new NestedFixture();
+                var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
+            Reward parent = fixture.reward("FailingParent", false);
+            Reward child = fixture.reward("FailingChild", gameModes);
+            child.getConfig().getConfigData().set("Chance", 50);
+            AtomicInteger rolls = winOnlyTheFirstRoll(utility);
+            com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            var fail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            fixture.handler.getInjectedRequirements().add(
+                    new com.bencodez.advancedcore.api.rewards.injectedrequirement.RequirementInject("AfterChance") {
+                @Override public boolean onRequirementRequest(Reward current, AdvancedCoreUser user,
+                        ConfigurationSection data, RewardOptions options) {
+                    if (current == child && fail.get()) throw new IllegalStateException("Synthetic requirement failure");
+                    return true;
+                }
+            }.alwaysForceNoData().priority(100));
+            AtomicInteger childEffects = new AtomicInteger();
+            fixture.handler.addInjectedReward(nestedChild(parent, child, childEffects,
+                    placeholders -> Reward.withReplayState(new RewardOptions().setCheckTimed(false)
+                            .withPlaceHolder(placeholders).addPlaceholder("owner", "child"), Reward.currentReplayState(),
+                            Reward.currentReplayKey(), "only", Reward.currentReplayOccurrenceId())));
+            queueParent(fixture, parent, new HashMap<>(java.util.Map.of("owner", "parent")));
+            assertEquals(1, fixture.stored("OfflineRewards").size());
+            assertEquals("parent", ArrayUtils.fromString(fixture.stored("OfflineRewards").get(0)
+                    .split("%placeholders%", 2)[1]).get("owner"));
+
+            fail.set(false);
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, rolls.get(), "a won chance must not be rolled again");
+            assertEquals(1, childEffects.get());
+            assertTrue(fixture.stored("OfflineRewards").isEmpty());
+        }
+    }
+
+    private static AtomicInteger winOnlyTheFirstRoll(
+            org.mockito.MockedStatic<com.bencodez.advancedcore.api.misc.MiscUtils> utility) {
+        AtomicInteger rolls = new AtomicInteger();
+        var random = mock(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS);
+        utility.when(com.bencodez.advancedcore.api.misc.MiscUtils::getInstance).thenReturn(random);
+        doAnswer(call -> rolls.incrementAndGet() == 1).when(random).checkChance(50, 100);
+        return rolls;
+    }
+
+    private static void queueParent(NestedFixture fixture, Reward parent, HashMap<String, String> placeholders)
+            throws Exception {
+        RewardOptions options = new RewardOptions().setCheckTimed(false);
+        options.setAsyncReplayKey(parent.getRewardName());
+        fixture.user.addOfflineRewards(parent, placeholders, options);
+        fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    private static RewardInject nestedChild(Reward parent, Reward child, AtomicInteger childEffects,
+            java.util.function.Function<HashMap<String, String>, RewardOptions> childOptions) {
+        return new RewardInject("Child") {
+            @Override public boolean supportsAsyncRequest() { return true; }
+            @Override public Object onRewardRequest(Reward current, AdvancedCoreUser user,
+                    ConfigurationSection data, HashMap<String, String> placeholders) { return null; }
+            @Override public CompletionStage<Object> onRewardRequestAsync(Reward current, AdvancedCoreUser user,
+                    ConfigurationSection data, HashMap<String, String> placeholders) {
+                if (current == parent) {
+                    return child.giveRewardAsync(user, childOptions.apply(placeholders)).thenApply(ignored -> null);
+                }
+                childEffects.incrementAndGet();
+                return CompletableFuture.completedFuture(null);
+            }
+        }.alwaysForceNoData();
+    }
+
+    /** Older queue entries can hold their own progress markers without a replay key. */
+    @Test void deferredEntryWithoutAReplayKeyKeepsItsOwnMarkers() throws Exception {
+        try (NestedFixture fixture = new NestedFixture()) {
+            Reward reward = fixture.reward("OlderEntry", false);
+            String marker = "__advancedcore_replay_nested_list_older";
+            fixture.user.addOfflineRewards(reward, new HashMap<>(), new RewardOptions().setCheckTimed(false));
+            ArrayList<String> queued = fixture.stored("OfflineRewards");
+            queued.set(0, queued.get(0).split("%placeholders%", 2)[0] + "%placeholders%"
+                    + ArrayUtils.makeString(new HashMap<>(java.util.Map.of(marker, "2", "payload", "retained"))));
+            fixture.persisted.put("OfflineRewards", queued);
+            when(fixture.plugin.getOptions().isPauseRewards()).thenReturn(true);
+
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, fixture.stored("OfflineRewards").size());
+            assertEquals("2", ArrayUtils.fromString(fixture.stored("OfflineRewards").get(0)
+                    .split("%placeholders%", 2)[1]).get(marker));
+        }
+    }
+
+    /** A delayed child is a new delivery: its own chance must be rolled when it is due. */
+    @Test void delayedChildOfAQueuedParentRollsItsOwnChance() throws Exception {
+        try (NestedFixture fixture = new NestedFixture();
+                var utility = mockStatic(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS)) {
+            Reward parent = fixture.reward("QueuedParent", false);
+            Reward child = fixture.reward("DelayedChild", false);
+            child.getConfig().getConfigData().set("Chance", 10);
+            child.getConfig().getConfigData().set("Delayed.Enabled", true);
+            child.getConfig().getConfigData().set("Delayed.Hours", 1);
+            child.setDelayEnabled(true);
+            child.setDelayHours(1);
+            var random = mock(com.bencodez.advancedcore.api.misc.MiscUtils.class, CALLS_REAL_METHODS);
+            utility.when(com.bencodez.advancedcore.api.misc.MiscUtils::getInstance).thenReturn(random);
+            doReturn(false).when(random).checkChance(10, 100);
+            com.bencodez.advancedcore.api.rewards.builtin.requirements.RequirementChance.register(fixture.handler, fixture.plugin);
+            AtomicInteger childEffects = new AtomicInteger();
+            fixture.handler.addInjectedReward(new RewardInject("Nested") {
+                @Override public boolean supportsAsyncRequest() { return true; }
+                @Override public Object onRewardRequest(Reward current, AdvancedCoreUser user,
+                        ConfigurationSection data, HashMap<String, String> placeholders) { return null; }
+                @Override public CompletionStage<Object> onRewardRequestAsync(Reward current, AdvancedCoreUser user,
+                        ConfigurationSection data, HashMap<String, String> placeholders) {
+                    if (current == child) {
+                        childEffects.incrementAndGet();
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return child.giveRewardAsync(user, Reward.withReplayState(
+                            new RewardOptions().withPlaceHolder(placeholders), Reward.currentReplayState(),
+                            Reward.currentReplayKey(), "only", Reward.currentReplayOccurrenceId()))
+                            .thenApply(ignored -> null);
+                }
+            }.alwaysForceNoData());
+            RewardOptions options = new RewardOptions().setCheckTimed(false);
+            options.setAsyncReplayKey("QueuedParent");
+            fixture.user.addOfflineRewards(parent, new HashMap<>(), options);
+            fixture.user.checkOfflineRewardsAsync().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            HashMap<String, Long> due = fixture.user.getTimedRewards();
+            assertEquals(1, due.size(), "the child must be queued for later");
+            assertEquals(0, childEffects.get());
+            due.replaceAll((entry, time) -> System.currentTimeMillis() - 1_000);
+            fixture.user.setTimedRewards(due);
+            fixture.user.checkDelayedTimedRewards();
+
+            verify(random).checkChance(10, 100);
+            assertEquals(0, childEffects.get(), "a lost chance must not give the child");
+        }
+    }
+
     private enum QueuedDeferral { MODE, PAUSE, REQUIREMENT, REQUIREMENT_FAILURE, NATIVE_REJECTION }
 
     private void queuedRequirementChanceScenario(boolean restart, QueuedDeferral reason, boolean timed) throws Exception {
