@@ -71,6 +71,8 @@ public class AdvancedCoreUser {
 
 	private static final String QUEUED_REFERENCE_PREFIX = "\\AdvancedCoreQueue/1/";
 	private static final String ASYNC_PROGRESS_DELIMITER = "%asyncprogress%";
+	/** Separates the creation time in a timed reward from the server that created it. */
+	private static final String TIMED_SERVER_DELIMITER = "@";
 	private static final String ASYNC_RETRY_DELIMITER = "%asyncretry%";
 	private static final String ASYNC_OCCURRENCE_DELIMITER = "%asyncoccurrence%";
 	private static final String ASYNC_REPLAY_KEY_PLACEHOLDER = "__AdvancedCoreAsyncReplayKey";
@@ -838,7 +840,11 @@ public class AdvancedCoreUser {
 		synchronized (plugin) {
 			HashMap<String, Long> timed = new HashMap<>(getTimedRewards());
 			String rewardName = queuedRewardReference(reward);
+			// Older versions skip this whole value, so they can still read the reward.
 			rewardName += "%extime%" + System.currentTimeMillis();
+			String server = timedRewardServer();
+			if (server != null) rewardName += TIMED_SERVER_DELIMITER + Base64.getUrlEncoder().withoutPadding()
+					.encodeToString(server.getBytes(StandardCharsets.UTF_8));
 
 			// This is a new delivery. Markers inherited from a queued parent would make it
 			// skip actions the parent finished or reuse the parent's won chance.
@@ -1241,7 +1247,8 @@ public class AdvancedCoreUser {
 
 			if (time != 0) {
 				Date timeDate = new Date(time);
-				if (new Date().after(timeDate) && claimTimedReward(entry.getKey(), time)) {
+				if (new Date().after(timeDate) && !belongsToAnotherServer(entry.getKey())
+						&& claimTimedReward(entry.getKey(), time)) {
 					String migratedEntry;
 					try {
 						migratedEntry = ensureTimedRewardOccurrence(entry.getKey(), time);
@@ -1597,10 +1604,49 @@ public class AdvancedCoreUser {
 		releaseReplayClaimsIfEmpty(claims);
 	}
 
+	/** This server's configured name, or null while it still has none. */
+	private String timedRewardServer() {
+		String server = plugin.getOptions().getServer();
+		// VotingPlugin's default, which every server has until an admin changes it.
+		return server == null || server.isBlank() || server.equalsIgnoreCase("PleaseSet") ? null : server;
+	}
+
+	/** The server that created a timed reward, or null if its entry does not say. */
+	private static String timedRewardOwner(String rewardEntry) {
+		int marker = rewardEntry.indexOf("%extime%");
+		if (marker < 0) return null;
+		int start = marker + "%extime%".length();
+		int end = rewardEntry.indexOf('%', start);
+		String value = rewardEntry.substring(start, end < 0 ? rewardEntry.length() : end);
+		int server = value.indexOf(TIMED_SERVER_DELIMITER);
+		if (server < 0) return null;
+		try {
+			return new String(Base64.getUrlDecoder().decode(value.substring(server + 1)), StandardCharsets.UTF_8);
+		} catch (IllegalArgumentException malformed) {
+			return null;
+		}
+	}
+
+	private boolean sharesTimedRewards() {
+		return plugin.getStorageType() == UserStorage.MYSQL;
+	}
+
+	private boolean belongsToAnotherServer(String rewardEntry) {
+		if (!sharesTimedRewards()) return false;
+		String owner = timedRewardOwner(rewardEntry);
+		return owner != null && !owner.equalsIgnoreCase(timedRewardServer());
+	}
+
 	private boolean claimTimedReward(String rewardEntry, long time) {
 		synchronized (plugin) {
 			ReplayClaims claims = replayClaims();
 			if (claims.timed.contains(rewardEntry) || !Long.valueOf(time).equals(getTimedRewards().get(rewardEntry))) {
+				return false;
+			}
+			String occurrence = occurrenceId(stripTimedExecutionMarker(rewardEntry));
+			if (occurrence != null && sharesTimedRewards()
+					&& plugin.getRewardHandler().wasTimedRewardGiven(occurrence)) {
+				completeTimedReward(rewardEntry, time);
 				return false;
 			}
 			claims.timed.add(rewardEntry);
@@ -1610,6 +1656,10 @@ public class AdvancedCoreUser {
 
 	private void completeTimedReward(String rewardEntry, long time) {
 		synchronized (plugin) {
+			String occurrence = occurrenceId(stripTimedExecutionMarker(rewardEntry));
+			if (occurrence != null && sharesTimedRewards()) {
+				plugin.getRewardHandler().rememberGivenTimedReward(occurrence);
+			}
 			ReplayClaims claims = replayClaims();
 			HashMap<String, Long> pending = getTimedRewards();
 			if (Long.valueOf(time).equals(pending.get(rewardEntry))) {
@@ -2769,10 +2819,16 @@ public class AdvancedCoreUser {
 	 * harmless, because a check claims each reward once.
 	 */
 	public void resumeTimedRewards() {
-		// Servers can share a MySQL database, and a stored reward does not say which
-		// server owns it. Starting a second timer there could give it twice.
-		if (plugin.getStorageType() == UserStorage.MYSQL || !plugin.getOptions().isProcessRewards()) return;
-		for (long time : new HashSet<>(getTimedRewards().values())) {
+		if (!plugin.getOptions().isProcessRewards()) return;
+		String server = timedRewardServer();
+		HashSet<Long> times = new HashSet<>();
+		for (Entry<String, Long> entry : getTimedRewards().entrySet()) {
+			// Servers can share a MySQL database. Only the one that created a reward starts it
+			// again, because a second timer elsewhere could give it twice.
+			String owner = timedRewardOwner(entry.getKey());
+			if (!sharesTimedRewards() || owner != null && owner.equalsIgnoreCase(server)) times.add(entry.getValue());
+		}
+		for (long time : times) {
 			if (time == 0) continue;
 			long delay = Math.max(0, time - System.currentTimeMillis()) + 500;
 			plugin.getRewardHandler().scheduleResumedCheck(getUUID() + "/" + time, this::checkDelayedTimedRewards, delay);
