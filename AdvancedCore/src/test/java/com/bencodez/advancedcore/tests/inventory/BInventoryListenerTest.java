@@ -24,10 +24,30 @@ import com.bencodez.advancedcore.api.inventory.BInventory;
 import com.bencodez.advancedcore.api.inventory.BInventoryButton;
 import com.bencodez.advancedcore.api.inventory.BInventoryListener;
 import com.bencodez.advancedcore.api.inventory.GUISession;
+import com.bencodez.advancedcore.tests.BaseTest;
 import com.bencodez.simpleapi.player.PlayerUtils;
 import com.bencodez.simpleapi.scheduler.BukkitScheduler;
 
 public class BInventoryListenerTest {
+
+	@Test
+	public void closeFromClickRunsOnTheClickingPlayersScheduler() {
+		TestContext context = createContext(true);
+		ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
+		AdvancedCorePlugin plugin = BaseTest.getInstance().plugin;
+		BukkitScheduler previous = plugin.getBukkitScheduler();
+		try {
+			when(plugin.getBukkitScheduler()).thenReturn(context.scheduler);
+			context.gui.new ClickEvent(context.event, context.button).closeInventory();
+		} finally {
+			when(plugin.getBukkitScheduler()).thenReturn(previous);
+		}
+
+		verify(context.scheduler).runTask(eq(plugin), task.capture(), eq(context.player));
+		verify(context.player, never()).closeInventory();
+		task.getValue().run();
+		verify(context.player).closeInventory();
+	}
 
 	@Test
 	public void guiButtonClickDefaultsToAsyncCallback() {
