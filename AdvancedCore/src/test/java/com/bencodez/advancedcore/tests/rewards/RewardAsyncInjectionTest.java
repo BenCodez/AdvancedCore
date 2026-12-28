@@ -2,6 +2,7 @@ package com.bencodez.advancedcore.tests.rewards;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -3082,6 +3083,103 @@ class RewardAsyncInjectionTest {
 				checkpoint.getCompletedInjectionCount());
 		resumed.toCompletableFuture().join();
 		assertEquals(1, alreadyApplied.get());
+	}
+
+	private RewardInject recording(String name, List<String> given, CompletionStage<Object> result) {
+		RewardInject inject = new RewardInject(name) {
+			@Override public boolean supportsAsyncRequest() { return true; }
+			@Override public Object onRewardRequest(Reward ignored, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> ignoredPlaceholders) { return null; }
+			@Override public CompletionStage<Object> onRewardRequestAsync(Reward ignored, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> placeholders) {
+				if (result == null) {
+					given.add(name);
+					return CompletableFuture.completedFuture(null);
+				}
+				return Reward.replayCommandSequence(plugin, placeholders, "console", List.of("broken", "next"),
+						List.of("broken", "next"), (command, ignoredIndex) -> {
+							given.add(command);
+							return command.equals("broken") ? result.thenApply(nothing -> null)
+									: CompletableFuture.completedFuture(null);
+						}).thenApply(nothing -> null);
+			}
+		};
+		return inject;
+	}
+
+	@Test
+	void liveRewardGivesTheRestAndStillReportsACommandThatThrew() {
+		List<String> given = new java.util.concurrent.CopyOnWriteArrayList<>();
+		Throwable broken = new org.bukkit.command.CommandException("Unhandled exception");
+		handler.getInjectedRewards().add(recording("Commands", given, CompletableFuture.failedFuture(broken)));
+		handler.getInjectedRewards().add(recording("Points", given, null));
+
+		Throwable failure = assertThrows(java.util.concurrent.CompletionException.class,
+				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
+
+		assertEquals(List.of("broken", "next", "Points"), given);
+		Reward.RewardReplayFailure reported = assertInstanceOf(Reward.RewardReplayFailure.class, failure.getCause());
+		assertEquals(broken, reported.getCause(), "the caller must not see a partly failed reward as delivered");
+		assertEquals(2, reported.getCompletedInjectionCount(), "nothing is left to give again");
+	}
+
+	@Test
+	void commandThatThrowsInANestedRewardDoesNotStopItsParent() {
+		List<String> given = new java.util.concurrent.CopyOnWriteArrayList<>();
+		Throwable broken = new org.bukkit.command.CommandException("Unhandled exception");
+		RewardInject commands = recording("Commands", given, CompletableFuture.failedFuture(broken));
+		handler.getInjectedRewards().add(new RewardInject("Child") {
+			@Override public boolean supportsAsyncRequest() { return true; }
+			@Override public Object onRewardRequest(Reward ignored, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> ignoredPlaceholders) { return null; }
+			@Override public CompletionStage<Object> onRewardRequestAsync(Reward parent, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> placeholders) {
+				assertFalse(startsReplay(new RewardOptions()), "a nested dispatch must leave the report to its parent");
+				return commands.onRewardRequestAsync(parent, user, ignoredData, placeholders);
+			}
+		});
+		handler.getInjectedRewards().add(recording("Points", given, null));
+
+		Throwable failure = assertThrows(java.util.concurrent.CompletionException.class,
+				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
+
+		assertEquals(List.of("broken", "next", "Points"), given);
+		assertEquals(broken, failure.getCause().getCause());
+	}
+
+	@Test
+	void laterFailureKeepsTheCommandThatThrew() {
+		Throwable broken = new org.bukkit.command.CommandException("Unhandled exception");
+		handler.getInjectedRewards().add(recording("Commands", new ArrayList<>(), CompletableFuture.failedFuture(broken)));
+		handler.getInjectedRewards().add(new RewardInject("Points") {
+			@Override public boolean supportsAsyncRequest() { return true; }
+			@Override public Object onRewardRequest(Reward ignored, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> ignoredPlaceholders) { return null; }
+			@Override public CompletionStage<Object> onRewardRequestAsync(Reward ignored, AdvancedCoreUser ignoredUser,
+					ConfigurationSection ignoredData, HashMap<String, String> ignoredPlaceholders) {
+				return CompletableFuture.failedFuture(new IllegalStateException("points"));
+			}
+		});
+
+		Throwable failure = assertThrows(java.util.concurrent.CompletionException.class,
+				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
+
+		List<Throwable> suppressed = new ArrayList<>();
+		for (Throwable current = failure; current != null; current = current.getCause()) {
+			suppressed.addAll(List.of(current.getSuppressed()));
+		}
+		assertTrue(suppressed.contains(broken));
+		assertTrue(findCheckpoint(failure).getCause().getMessage().endsWith("points"));
+	}
+
+	private static boolean startsReplay(RewardOptions options) {
+		try {
+			java.lang.reflect.Method method = Reward.class.getDeclaredMethod("startsReplay", RewardOptions.class);
+			method.setAccessible(true);
+			return (boolean) method.invoke(null, options);
+		} catch (ReflectiveOperationException failure) {
+			throw new AssertionError(failure);
+		}
 	}
 
 	@Test

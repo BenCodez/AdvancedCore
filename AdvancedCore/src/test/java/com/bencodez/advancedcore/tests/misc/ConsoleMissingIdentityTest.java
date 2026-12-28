@@ -384,6 +384,96 @@ class ConsoleMissingIdentityTest {
             bukkit.verify(() -> Bukkit.getOfflinePlayer(""), never());
         } finally { stateLocal.remove(); keyLocal.remove(); }
     }
+    /** Runs a two command list whose first command throws the way Bukkit reports a broken command. */
+    private List<String> runThrowingCommandList(java.util.function.Consumer<Reward.ReplayCheckpoint> checkpoint,
+            RuntimeException thrown, boolean expectFailure) throws Exception {
+        var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
+        ctor.setAccessible(true);
+        Reward.ReplayState state = ctor.newInstance(new HashMap<>(), new HashMap<>(), false);
+        if (checkpoint != null) {
+            var consumer = Reward.ReplayState.class.getDeclaredMethod("setCheckpointConsumer", java.util.function.Consumer.class);
+            consumer.setAccessible(true); consumer.invoke(state, checkpoint);
+            var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
+            doAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return null; }).when(timer).execute(any());
+            when(plugin.getTimer()).thenReturn(timer);
+        }
+        List<String> dispatches = new ArrayList<>();
+        Field stateField = Reward.class.getDeclaredField("ACTIVE_REPLAY_STATE"); stateField.setAccessible(true);
+        Field keyField = Reward.class.getDeclaredField("ACTIVE_REPLAY_KEY"); keyField.setAccessible(true);
+        @SuppressWarnings("unchecked") ThreadLocal<Reward.ReplayState> stateLocal = (ThreadLocal<Reward.ReplayState>) stateField.get(null);
+        @SuppressWarnings("unchecked") ThreadLocal<String> keyLocal = (ThreadLocal<String>) keyField.get(null);
+        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getServer).thenReturn(server);
+            bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+            doAnswer(call -> { String command = call.getArgument(1); dispatches.add(command);
+                if (command.equals("first")) throw thrown;
+                return true; }).when(server).dispatchCommand(eq(console), anyString());
+            stateLocal.set(state); keyLocal.set("reward/0");
+            var result = MiscUtils.getInstance().executeConsoleCommandsAsync("Known",
+                    new ArrayList<>(List.of("first", "second")), new HashMap<>(), false).toCompletableFuture();
+            if (expectFailure) {
+                Throwable cause = assertThrows(CompletionException.class, result::join);
+                while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+                org.junit.jupiter.api.Assertions.assertSame(thrown, cause);
+            } else result.join();
+        } finally { stateLocal.remove(); keyLocal.remove(); }
+        return dispatches;
+    }
+    @Test void liveRewardContinuesAfterACommandThrows() throws Exception {
+        assertEquals(List.of("first", "second"), runThrowingCommandList(null,
+                new org.bukkit.command.CommandException("Unhandled exception"), true));
+    }
+    @Test void queuedRewardStillRetriesACommandThatThrows() throws Exception {
+        assertEquals(List.of("first"), runThrowingCommandList(ignored -> { },
+                new org.bukkit.command.CommandException("Unhandled exception"), true));
+    }
+    @Test void liveRewardStillFailsWhenTheCommandCouldNotBeDispatched() throws Exception {
+        assertEquals(List.of("first"), runThrowingCommandList(null,
+                new IllegalStateException("Dispatched from the wrong thread"), true));
+    }
+    @Test void laterDispatchFailureKeepsTheCommandThatThrew() throws Exception {
+        var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
+        ctor.setAccessible(true);
+        var thrown = new org.bukkit.command.CommandException("Unhandled exception");
+        var unavailable = new IllegalStateException("player left");
+        for (String key : new String[] { null, "reward/0" }) {
+            var result = Reward.replayCommandSequence(plugin, new HashMap<>(), "player", List.of("first", "second"),
+                    List.of("first", "second"), ctor.newInstance(new HashMap<>(), new HashMap<>(), false), key,
+                    (command, ignored) -> java.util.concurrent.CompletableFuture.failedFuture(
+                            command.equals("first") ? thrown : unavailable));
+            Throwable failure = assertThrows(CompletionException.class, () -> result.toCompletableFuture().join());
+            List<Throwable> all = new ArrayList<>();
+            for (Throwable current = failure; current != null; current = current.getCause()) {
+                all.add(current); all.addAll(List.of(current.getSuppressed()));
+            }
+            assertTrue(all.contains(unavailable)); assertTrue(all.contains(thrown));
+        }
+    }
+    @Test void numberPlaceholderSurvivesACommandThatThrows() throws Exception {
+        var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
+        ctor.setAccessible(true);
+        var handler = mock(com.bencodez.advancedcore.api.rewards.RewardHandler.class);
+        var injections = new java.util.concurrent.CopyOnWriteArrayList<com.bencodez.advancedcore.api.rewards.injected.RewardInject>();
+        when(handler.getInjectedRewards()).thenReturn(injections);
+        com.bencodez.advancedcore.api.rewards.builtin.RewardCommands.registerNumberCommand(handler, plugin);
+        var user = mock(com.bencodez.advancedcore.api.user.AdvancedCoreUser.class);
+        when(user.getPlayerName()).thenReturn("Known");
+        var config = new org.bukkit.configuration.file.YamlConfiguration();
+        config.set("NumberCommand.Min", 7); config.set("NumberCommand.Max", 7); config.set("NumberCommand.Command", "broken");
+        Field stateField = Reward.class.getDeclaredField("ACTIVE_REPLAY_STATE"); stateField.setAccessible(true);
+        Field keyField = Reward.class.getDeclaredField("ACTIVE_REPLAY_KEY"); keyField.setAccessible(true);
+        @SuppressWarnings("unchecked") ThreadLocal<Reward.ReplayState> stateLocal = (ThreadLocal<Reward.ReplayState>) stateField.get(null);
+        @SuppressWarnings("unchecked") ThreadLocal<String> keyLocal = (ThreadLocal<String>) keyField.get(null);
+        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getServer).thenReturn(server);
+            bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+            when(server.dispatchCommand(eq(console), anyString()))
+                    .thenThrow(new org.bukkit.command.CommandException("Unhandled exception"));
+            stateLocal.set(ctor.newInstance(new HashMap<>(), new HashMap<>(), false)); keyLocal.set("reward/0");
+            assertEquals("7", injections.get(0).onRewardRequestAsync(mock(Reward.class), user, config, new HashMap<>())
+                    .toCompletableFuture().join());
+        } finally { stateLocal.remove(); keyLocal.remove(); }
+    }
     @Test void configuredSingleRandomAndLegacySectionUseSavedCommandsWithoutIdentity() throws Exception {
         var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
         ctor.setAccessible(true);

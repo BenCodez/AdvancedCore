@@ -117,7 +117,15 @@ public class RewardExecutor {
         if (path == null || data == null) return CompletableFuture.completedFuture(null);
         if (!plugin.isEnabled()) return disabledDispatch();
 
+        boolean outermost = Reward.startsReplay(options);
         Reward.ReplayState replayState = Reward.replayStateFor(options);
+        CompletionStage<Void> given = giveConfiguredRewardAsync(user, data, path, context, replayState);
+        return outermost ? replayState.reportCommandFailure(given, options.getPlaceholders()) : given;
+    }
+
+    private CompletionStage<Void> giveConfiguredRewardAsync(AdvancedCoreUser user, ConfigurationSection data,
+            String path, RewardExecutionContext context, Reward.ReplayState replayState) {
+        RewardOptions options = context.getOptions();
         if (options.getAsyncReplayOccurrenceId() == null) {
             String activeOccurrenceId = Reward.currentReplayOccurrenceId();
             if (activeOccurrenceId != null) options.setAsyncReplayOccurrenceId(activeOccurrenceId);
@@ -269,10 +277,13 @@ public class RewardExecutor {
 		if (!plugin.isEnabled()) return disabledDispatch();
 		if (reward.startsWith("/")) {
 			RewardOptions options = context.getOptions();
-			return Reward.replayCommandSequence(plugin, context.getPlaceholders(), "direct", java.util.List.of(reward),
-					Reward.replayStateFor(options), options.getAsyncReplayKey(),
+			boolean outermost = Reward.startsReplay(options);
+			Reward.ReplayState replayState = Reward.replayStateFor(options);
+			CompletionStage<Void> given = Reward.replayCommandSequence(plugin, context.getPlaceholders(), "direct",
+					java.util.List.of(reward), replayState, options.getAsyncReplayKey(),
 					(command, ignoredIndex) -> MiscUtils.getInstance().executeConsoleCommandsAsync(
 							user.getPlayerName(), command, context.getPlaceholders()));
+			return outermost ? given : Reward.continueAfterThrownCommand(replayState, given);
 		}
 		Reward resolved = handler.getReward(reward);
 		if (resolved == null && Reward.isDurableReplay(context.getOptions())) {
