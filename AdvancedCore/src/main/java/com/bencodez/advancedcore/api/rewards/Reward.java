@@ -1023,6 +1023,31 @@ public class Reward {
 		}
 	}
 
+	/** Copies ordinary reward placeholders without any durable replay markers. */
+	public static HashMap<String, String> withoutReplayMetadata(Map<String, String> source) {
+		HashMap<String, String> result = source == null ? new HashMap<>() : new HashMap<>(source);
+		result.keySet().removeIf(Reward::isReplayMetadataKey);
+		return result;
+	}
+
+	/** Placeholders to queue with this reward, without markers copied from another reward. */
+	public HashMap<String, String> ownReplayPlaceholders(RewardOptions options) {
+		if (options.getAsyncReplayKey() != null || options.getAsyncReplayState() != null
+				|| options.getAsyncReplayCheckpointConsumer() != null) {
+			return new HashMap<>(options.getPlaceholders());
+		}
+		// Before delivery starts, only this reward's chance can have been decided.
+		HashMap<String, String> own = withoutReplayMetadata(options.getPlaceholders());
+		String chanceKey = chanceReplayKey(options);
+		String chance = options.getPlaceholders().get(chanceKey);
+		if (chance != null) {
+			own.put(chanceKey, chance);
+			// The result is saved under this reward's name, so a copied parent key must not replace it.
+			own.remove("__AdvancedCoreAsyncReplayKey");
+		}
+		return own;
+	}
+
 	private static boolean isReplayMetadataKey(String key) {
 		return key != null && (key.startsWith(REPLAY_SELECTION_PREFIX) || key.startsWith(REPLAY_COMMAND_PREFIX)
 				|| key.startsWith(REPLAY_NESTED_LIST_PREFIX) || key.startsWith(REPLAY_SINGLE_CHILD_PREFIX)
@@ -1703,7 +1728,9 @@ public class Reward {
 						() -> evaluateLiveRewardDecision(user, stableOptions, snapshot)))
 				.thenCompose(decision -> continueOffServerThread(
 						() -> finishRewardAsync(user, stableOptions, decision)))
-				.exceptionallyCompose(failure -> CompletableFuture.failedFuture(isDurableReplay(stableOptions)
+				.exceptionallyCompose(failure -> CompletableFuture.failedFuture(
+						// A nested reward's won chance is in the shared state that its parent saves.
+						stableOptions.getAsyncReplayCheckpointConsumer() != null
 						&& hasApprovedReplayChance(stableOptions)
 						? replayFailureWithSnapshot(stableOptions, failure) : failure));
 	}
@@ -1785,7 +1812,8 @@ public class Reward {
 								current.vanished(), current.liveOffline(), !inject.isAllowReattempt(),
 								current.playerEligibilityDenied() || "GameModes".equals(inject.getPath()));
 						if ("Chance".equals(inject.getPath())
-								&& RewardEligibility.isConfigured(plugin, getConfig().getConfigData())) {
+								&& (isDurableReplay(options)
+										|| RewardEligibility.isConfigured(plugin, getConfig().getConfigData()))) {
 							String key = chanceReplayKey(options);
 							options.addPlaceholder(key, "1");
 							if (options.getAsyncReplayState() != null) options.getAsyncReplayState().recordReplayMetadata(key, "1");
