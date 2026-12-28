@@ -82,6 +82,8 @@ public class RewardHandler {
         }
     }
 
+    /** Login timers still waiting, so a player who reconnects does not add more. */
+    private final Set<String> resumedChecks = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final CompletableFuture<Void> delayedTimerTermination = new CompletableFuture<>();
     private final CompletionStage<Void> delayedTimerRetirement = delayedTimerTermination.minimalCompletionStage();
     @Getter
@@ -379,6 +381,20 @@ public class RewardHandler {
      */
     @Deprecated
     public void startup() {
+    }
+
+    /** Schedules a login's timed reward check unless an earlier login's check with this key is still waiting. */
+    public void scheduleResumedCheck(String key, Runnable check, long delayMillis) {
+        if (!resumedChecks.add(key)) return;
+        try {
+            getDelayedTimer().schedule(() -> {
+                resumedChecks.remove(key);
+                check.run();
+            }, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException rejected) {
+            resumedChecks.remove(key);
+            throw rejected;
+        }
     }
 
     public void updateReward(Configuration data, String path, RewardOptions rewardOptions) {

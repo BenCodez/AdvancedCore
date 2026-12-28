@@ -132,6 +132,18 @@ class TimedRewardResumeTest {
         assertEquals(List.of(), given);
     }
 
+    @Test void repeatedLoginsShareOneTimer() {
+        pending(UserStorage.SQLITE, System.currentTimeMillis() + 5 * MINUTE);
+
+        user.resumeTimedRewards();
+        user.resumeTimedRewards();
+        assertEquals(1, checks.size());
+
+        runChecks();
+        user.resumeTimedRewards();
+        assertEquals(1, checks.size(), "a finished timer must not block the next login");
+    }
+
     /** A bulk command adds rewards through a user that only sees its own snapshot. */
     @Test void loginIsNotBlockedByATimerThatReadsAnOldSnapshot() {
         long time = System.currentTimeMillis() - 1000;
