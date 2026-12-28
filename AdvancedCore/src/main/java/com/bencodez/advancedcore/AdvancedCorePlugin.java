@@ -2532,7 +2532,6 @@ public abstract class AdvancedCorePlugin extends JavaPlugin {
 			debug("Not loading userdata");
 			return;
 		}
-		rewardHandler.startup();
 		getBukkitScheduler().runTaskLaterAsynchronously(this, new Runnable() {
 
 			@Override

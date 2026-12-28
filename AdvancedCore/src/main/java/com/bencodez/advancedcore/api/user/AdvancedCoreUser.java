@@ -2754,13 +2754,20 @@ public class AdvancedCoreUser {
 			delay = 0;
 		}
 		delay += 500;
-		plugin.getRewardHandler().getDelayedTimer().schedule(new Runnable() {
+		plugin.getRewardHandler().scheduleTimedCheck(getUUID() + "/" + time, this::checkDelayedTimedRewards, delay);
+	}
 
-			@Override
-			public void run() {
-				checkDelayedTimedRewards();
-			}
-		}, delay, TimeUnit.MILLISECONDS);
+	/**
+	 * Timers are lost at a restart while their rewards stay stored. Called at login
+	 * to start them again.
+	 */
+	public void resumeTimedRewards() {
+		// Servers can share a MySQL database, and a stored reward does not say which
+		// server owns it. Starting a second timer there could give it twice.
+		if (plugin.getStorageType() == UserStorage.MYSQL || !plugin.getOptions().isProcessRewards()) return;
+		for (long time : new HashSet<>(getTimedRewards().values())) {
+			if (time != 0) loadTimedDelayedTimer(time);
+		}
 	}
 
 	/**

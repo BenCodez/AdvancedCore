@@ -2,9 +2,7 @@ package com.bencodez.advancedcore.api.rewards;
 
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CompletionStage;
@@ -23,7 +21,6 @@ import com.bencodez.advancedcore.api.rewards.injected.RewardInject;
 import com.bencodez.advancedcore.api.rewards.injectedrequirement.RequirementInject;
 import com.bencodez.advancedcore.api.user.AdvancedCoreUser;
 import com.bencodez.advancedcore.api.user.PersistedQueueReference;
-import com.bencodez.advancedcore.api.user.UserStartup;
 import com.bencodez.advancedcore.command.gui.RewardEditGUI;
 
 import lombok.Getter;
@@ -85,6 +82,7 @@ public class RewardHandler {
         }
     }
 
+    private final Set<String> timedChecks = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final CompletableFuture<Void> delayedTimerTermination = new CompletableFuture<>();
     private final CompletionStage<Void> delayedTimerRetirement = delayedTimerTermination.minimalCompletionStage();
     @Getter
@@ -375,30 +373,27 @@ public class RewardHandler {
         rewardInjectionRegistry.sortInjectedRewards();
     }
 
+    /**
+     * Timed rewards are restored when their player joins.
+     *
+     * @deprecated does nothing; see {@link AdvancedCoreUser#resumeTimedRewards()}
+     */
+    @Deprecated
     public void startup() {
-        plugin.addUserStartup(new UserStartup() {
-            @Override
-            public void onFinish() {
-            }
+    }
 
-            @Override
-            public void onStart() {
-                plugin.debug("Checking timed/delayed rewards");
-            }
-
-            @Override
-            public void onStartUp(AdvancedCoreUser user) {
-                try {
-                    HashMap<String, Long> timed = user.getTimedRewards();
-                    for (Entry<String, Long> entry : timed.entrySet()) {
-                        user.loadTimedDelayedTimer(entry.getValue().longValue());
-                    }
-                } catch (Exception ex) {
-                    plugin.debug("Failed to update delayed/timed for: " + user.getUUID());
-                    plugin.debug(ex);
-                }
-            }
-        });
+    /** Schedules a timed reward check unless one with the same key is already waiting. */
+    public void scheduleTimedCheck(String key, Runnable check, long delayMillis) {
+        if (!timedChecks.add(key)) return;
+        try {
+            getDelayedTimer().schedule(() -> {
+                timedChecks.remove(key);
+                check.run();
+            }, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException rejected) {
+            timedChecks.remove(key);
+            throw rejected;
+        }
     }
 
     public void updateReward(Configuration data, String path, RewardOptions rewardOptions) {

@@ -55,6 +55,12 @@ public class PlayerJoinEvent implements Listener {
 		plugin.getBedrockHandle().learn(user);
 
 		user.checkOfflineRewards();
+		try {
+			user.resumeTimedRewards();
+		} catch (RuntimeException e) {
+			plugin.getLogger().log(java.util.logging.Level.WARNING,
+					"Could not check the delayed rewards of " + player.getName(), e);
+		}
 		user.setLastOnline(System.currentTimeMillis());
 		user.updateName(false);
 
