@@ -91,7 +91,7 @@ public class BInventory {
 
 		public void runSync(Runnable runnable) {
 			AdvancedCorePlugin plugin = AdvancedCorePlugin.getInstance();
-			plugin.getBukkitScheduler().runTask(plugin, runnable);
+			plugin.getBukkitScheduler().runTask(plugin, runnable, player);
 		}
 	}
 
