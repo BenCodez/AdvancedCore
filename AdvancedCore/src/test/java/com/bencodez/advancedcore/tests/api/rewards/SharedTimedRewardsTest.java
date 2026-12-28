@@ -11,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -180,6 +181,62 @@ class SharedTimedRewardsTest {
 
         assertEquals(List.of("survival a", "survival c"), given);
         assertEquals(1, database.size(), "the old copy is removed, the lobby's reward stays");
+    }
+
+    @Test void rewardWrittenBackBeforeARestartIsNotGivenAgain() {
+        Server survival = new Server("survival");
+        survival.delay("a", past());
+        ArrayList<String> old = new ArrayList<>(database);
+        survival.runTimers();
+        database = old;
+
+        Server restarted = new Server("survival");
+        restarted.join();
+        restarted.runTimers();
+
+        assertEquals(List.of("survival a"), given);
+        assertEquals(List.of(), database);
+    }
+
+    @Test void manyLaterRewardsDoNotMakeItForgetOne() {
+        Server survival = new Server("survival");
+        survival.delay("a", past());
+        ArrayList<String> old = new ArrayList<>(database);
+        survival.runTimers();
+        for (int i = 0; i < 10_001; i++) survival.handler.rememberGivenTimedReward(UUID.randomUUID().toString());
+        database = old;
+
+        survival.join();
+        survival.runTimers();
+
+        assertEquals(List.of("survival a"), given);
+    }
+
+    @Test void givenListDropsOldAndUnfinishedLines() throws Exception {
+        String recent = UUID.randomUUID().toString();
+        String old = UUID.randomUUID().toString();
+        Path file = folders.resolve("survival").resolve("GivenTimedRewards.txt");
+        Files.createDirectories(file.getParent());
+        long now = System.currentTimeMillis();
+        Files.writeString(file, (now - 31 * 24 * HOUR) + " " + old + "\n" + now + " " + recent + "\n" + now + " 12");
+        Server survival = new Server("survival");
+
+        assertTrue(survival.handler.wasTimedRewardGiven(recent));
+        assertEquals(false, survival.handler.wasTimedRewardGiven(old));
+        assertEquals(List.of(now + " " + recent), Files.readAllLines(file));
+        survival.handler.rememberGivenTimedReward(old);
+        assertTrue(new Server("survival").handler.wasTimedRewardGiven(old));
+    }
+
+    @Test void rewardIsStillGivenWhenTheListCannotBeWritten() throws Exception {
+        Files.writeString(folders.resolve("survival"), "not a folder");
+        Server survival = new Server("survival");
+        survival.delay("a", past());
+
+        survival.runTimers();
+
+        assertEquals(List.of("survival a"), given);
+        assertEquals(List.of(), database);
     }
 
     @Test void failedRewardIsStillOwnedAfterARestart() {

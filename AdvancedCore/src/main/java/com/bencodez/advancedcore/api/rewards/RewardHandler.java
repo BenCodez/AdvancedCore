@@ -82,13 +82,7 @@ public class RewardHandler {
         }
     }
 
-    /** Timed rewards given since the start, because another server can write its old copy of one back. */
-    private final Set<String> givenTimedRewards = java.util.Collections.synchronizedSet(
-            java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<>() {
-                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
-                    return size() > 10_000;
-                }
-            }));
+    private GivenTimedRewards givenTimedRewards;
     /** Login timers still waiting, so a player who reconnects does not add more. */
     private final Set<String> resumedChecks = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final CompletableFuture<Void> delayedTimerTermination = new CompletableFuture<>();
@@ -390,9 +384,18 @@ public class RewardHandler {
     public void startup() {
     }
 
-    public void rememberGivenTimedReward(String occurrence) { givenTimedRewards.add(occurrence); }
+    private synchronized GivenTimedRewards givenTimedRewards() {
+        if (givenTimedRewards == null) {
+            givenTimedRewards = new GivenTimedRewards(
+                    plugin.getDataFolder().toPath().resolve("GivenTimedRewards.txt"), plugin.getLogger());
+        }
+        return givenTimedRewards;
+    }
 
-    public boolean wasTimedRewardGiven(String occurrence) { return givenTimedRewards.contains(occurrence); }
+    /** Remembers for 30 days, also over restarts, that this server gave a timed reward. */
+    public void rememberGivenTimedReward(String occurrence) { givenTimedRewards().add(occurrence); }
+
+    public boolean wasTimedRewardGiven(String occurrence) { return givenTimedRewards().contains(occurrence); }
 
     /** Schedules a login's timed reward check unless an earlier login's check with this key is still waiting. */
     public void scheduleResumedCheck(String key, Runnable check, long delayMillis) {
