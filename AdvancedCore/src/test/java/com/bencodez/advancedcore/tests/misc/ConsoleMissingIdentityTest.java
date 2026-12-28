@@ -431,6 +431,24 @@ class ConsoleMissingIdentityTest {
         assertEquals(List.of("first"), runThrowingCommandList(null,
                 new IllegalStateException("Dispatched from the wrong thread"), true));
     }
+    @Test void laterDispatchFailureKeepsTheCommandThatThrew() throws Exception {
+        var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
+        ctor.setAccessible(true);
+        var thrown = new org.bukkit.command.CommandException("Unhandled exception");
+        var unavailable = new IllegalStateException("player left");
+        for (String key : new String[] { null, "reward/0" }) {
+            var result = Reward.replayCommandSequence(plugin, new HashMap<>(), "player", List.of("first", "second"),
+                    List.of("first", "second"), ctor.newInstance(new HashMap<>(), new HashMap<>(), false), key,
+                    (command, ignored) -> java.util.concurrent.CompletableFuture.failedFuture(
+                            command.equals("first") ? thrown : unavailable));
+            Throwable failure = assertThrows(CompletionException.class, () -> result.toCompletableFuture().join());
+            List<Throwable> all = new ArrayList<>();
+            for (Throwable current = failure; current != null; current = current.getCause()) {
+                all.add(current); all.addAll(List.of(current.getSuppressed()));
+            }
+            assertTrue(all.contains(unavailable)); assertTrue(all.contains(thrown));
+        }
+    }
     @Test void numberPlaceholderSurvivesACommandThatThrows() throws Exception {
         var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
         ctor.setAccessible(true);

@@ -751,8 +751,14 @@ public class Reward {
 
 	private static CompletionStage<Void> failWithThrownCommand(CompletionStage<Void> sequence,
 			AtomicReference<Throwable> thrown) {
-		return sequence.thenCompose(ignored -> thrown.get() == null ? CompletableFuture.completedFuture(null)
-				: CompletableFuture.failedFuture(thrown.get()));
+		return sequence.handle((ignored, failure) -> failure).thenCompose(failure -> {
+			Throwable command = thrown.get();
+			if (failure == null) {
+				return command == null ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(command);
+			}
+			if (command != null) failure.addSuppressed(command);
+			return CompletableFuture.failedFuture(failure);
+		});
 	}
 
 	/** Bukkit reports every exception thrown by a command as a CommandException. */
