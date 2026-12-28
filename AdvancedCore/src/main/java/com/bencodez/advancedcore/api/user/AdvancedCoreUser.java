@@ -774,9 +774,16 @@ public class AdvancedCoreUser {
 		synchronized (plugin) {
 			ArrayList<String> offlineRewards = getOfflineRewards();
 			Reward.preserveReplayState(options);
-			HashMap<String, String> savedPlaceholders = placeholders == null ? new HashMap<>()
-					: new HashMap<>(placeholders);
-			if (options != null) savedPlaceholders.putAll(options.getPlaceholders());
+			// Markers in the passed placeholders can belong to a queued parent, including
+			// its won chance. Only this reward's own markers may be saved.
+			HashMap<String, String> savedPlaceholders = Reward.withoutReplayMetadata(placeholders);
+			if (options != null) {
+				HashMap<String, String> own = reward.ownReplayPlaceholders(options);
+				if (!own.containsKey(ASYNC_REPLAY_KEY_PLACEHOLDER)
+						&& options.getPlaceholders().containsKey(ASYNC_REPLAY_KEY_PLACEHOLDER))
+					savedPlaceholders.remove(ASYNC_REPLAY_KEY_PLACEHOLDER);
+				savedPlaceholders.putAll(own);
+			}
 			if (options != null && options.getAsyncReplayKey() != null)
 				savedPlaceholders.put(ASYNC_REPLAY_KEY_PLACEHOLDER, options.getAsyncReplayKey());
 			String queued = queuedRewardReference(reward, options) + "%placeholders%"
@@ -833,7 +840,10 @@ public class AdvancedCoreUser {
 			String rewardName = queuedRewardReference(reward);
 			rewardName += "%extime%" + System.currentTimeMillis();
 
-			timed.put(rewardName + "%placeholders%" + ArrayUtils.makeString(placeholders), epochMilli);
+			// This is a new delivery. Markers inherited from a queued parent would make it
+			// skip actions the parent finished or reuse the parent's won chance.
+			timed.put(rewardName + "%placeholders%"
+					+ ArrayUtils.makeString(Reward.withoutReplayMetadata(placeholders)), epochMilli);
 			setTimedRewards(timed);
 		}
 		loadTimedDelayedTimer(epochMilli);
