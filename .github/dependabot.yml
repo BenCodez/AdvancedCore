@@ -4,8 +4,19 @@
 # https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
 
 version: 2
+# Dependabot can only reach repositories outside its default list when they are declared here.
+registries:
+  bencodez:
+    type: maven-repository
+    url: https://nexus.bencodez.com/repository/maven-public/
+  nickuc:
+    type: maven-repository
+    url: https://repo.nickuc.com/maven-releases/
 updates:
   - package-ecosystem: "maven" # See documentation for possible values
     directory: "/AdvancedCore/" # Location of package manifests
+    registries:
+      - bencodez
+      - nickuc
     schedule:
       interval: "weekly"
