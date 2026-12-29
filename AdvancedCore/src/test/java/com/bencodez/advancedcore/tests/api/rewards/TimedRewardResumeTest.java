@@ -161,7 +161,7 @@ class TimedRewardResumeTest {
         assertEquals(List.of(), stored);
     }
 
-    @Test void sharedDatabaseIsLeftToTheServerThatOwnsTheReward() {
+    @Test void sharedDatabaseRewardWithoutAnOwnerIsNotRestarted() {
         pending(UserStorage.MYSQL, System.currentTimeMillis() - MINUTE);
 
         user.resumeTimedRewards();
