@@ -25,6 +25,57 @@ jobs:
       - name: Build with Maven
         run: mvn -B -f AdvancedCore/pom.xml package
 
+  # VotingPlugin embeds this library, so its live reward tests cover the reward code here.
+  votingplugin-rewards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Move this forward when VotingPlugin's reward tests change.
+      VOTINGPLUGIN_REV: d10e4255a0df1304e846e9d793bd33108d5f06c7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: BenCodez/VotingPlugin
+          ref: ${{ env.VOTINGPLUGIN_REV }}
+          path: votingplugin
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+      - name: Build VotingPlugin with this AdvancedCore
+        run: |
+          set -euo pipefail
+          # A version that is published nowhere, so no other AdvancedCore can be used by mistake.
+          python3 - <<'EOF'
+          import re
+          for path in ("AdvancedCore/pom.xml", "votingplugin/VotingPlugin/pom.xml"):
+              with open(path, encoding="utf-8", newline="") as file:
+                  text = file.read()
+              text, count = re.subn(r"(<artifactId>advancedcore</artifactId>\s*<version>)[^<]+", r"\g<1>0-this-build", text)
+              if count != 1:
+                  raise SystemExit(f"{path}: expected one AdvancedCore version, found {count}")
+              with open(path, "w", encoding="utf-8", newline="") as file:
+                  file.write(text)
+          EOF
+          mvn -B -f AdvancedCore/pom.xml -DskipTests install
+          mvn -B -f votingplugin/VotingPlugin/pom.xml -DskipTests package
+          mkdir "$RUNNER_TEMP/vp"
+          cp votingplugin/VotingPlugin/target/VotingPlugin.jar "$RUNNER_TEMP/vp/"
+      - name: Give live rewards
+        working-directory: ${{ runner.temp }}/vp
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+        run: |
+          sudo systemctl start mysql
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install PyYAML==6.0.3
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/votingplugin/.github/spigot/rewards.py"
+
   dependency-submission:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

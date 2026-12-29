@@ -1303,7 +1303,10 @@ public class FullInventoryHandlerTest {
         var platform = new com.bencodez.advancedcore.bukkit.runtime.BukkitRuntimePlatform(f.plugin);
         new com.bencodez.advancedcore.core.runtime.AdvancedCoreRuntime(platform).shutdown(System.nanoTime());
         assertTrue(saved.await(1, TimeUnit.SECONDS), "already accepted overflow needs an independent final publication on incomplete shutdown");
-        assertEquals(item, f.data.getItemStack("FullInventory." + player + ".Items.0"));
+        // The live data is updated right after the save, under the same lock.
+        synchronized (f.serverData) {
+            assertEquals(item, f.data.getItemStack("FullInventory." + player + ".Items.0"));
+        }
     }
 
 
