@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 30
     env:
       # Move this forward when VotingPlugin's reward tests change.
-      VOTINGPLUGIN_REV: 82115c800ba253bb68a6f49a99732fc42f29bfd3
+      VOTINGPLUGIN_REV: d10e4255a0df1304e846e9d793bd33108d5f06c7
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
