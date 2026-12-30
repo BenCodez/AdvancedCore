@@ -23,11 +23,11 @@ public final class PlatformServicesFixture {
     public static void run() {
         FakePlatform platform = new FakePlatform();
         ConsoleCommandDispatcher dispatcher = new ConsoleCommandDispatcher(platform);
-        String[] input = {"/one", "//two", " /three", "[Javascript=literal]", "", null};
-        String[] expected = {"one", "/two", " /three", "[Javascript=literal]", "", null};
+        String[] input = {"/one", "//two", " /three", "[Javascript=literal]", "", null, "  ", "/", "/  ", "/last"};
+        String[] expected = {"one", "/two", " /three", "[Javascript=literal]", "last"};
         for (int i = 0; i < input.length; i++) dispatcher.dispatch(input[i], i, true);
         require(platform.commands.isEmpty(), "dispatch happened before handoff");
-        require(platform.delays.equals(List.of(0L, 1L, 2L, 3L, 4L, 5L)), "stagger changed");
+        require(platform.delays.equals(List.of(0L, 1L, 2L, 3L, 9L)), "stagger changed");
         platform.pending.forEach(Runnable::run);
         require(platform.commands.equals(java.util.Arrays.asList(expected)), "command text changed");
 

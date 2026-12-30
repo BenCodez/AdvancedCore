@@ -349,6 +349,43 @@ class ConsoleMissingIdentityTest {
             verify(server, never()).dispatchCommand(eq(console), contains("%player%"));
         }
     }
+    @Test void blankSlotsKeepQueuedProgressAcrossRetry() throws Exception {
+        var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
+        ctor.setAccessible(true);
+        var state = ctor.newInstance(new HashMap<>(), new HashMap<>(), false);
+        var consumer = Reward.ReplayState.class.getDeclaredMethod("setCheckpointConsumer", java.util.function.Consumer.class);
+        consumer.setAccessible(true);
+        List<Reward.ReplayCheckpoint> saved = new ArrayList<>();
+        consumer.invoke(state, (java.util.function.Consumer<Reward.ReplayCheckpoint>) saved::add);
+        var timer = mock(java.util.concurrent.ScheduledExecutorService.class);
+        doAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return null; }).when(timer).execute(any());
+        when(plugin.getTimer()).thenReturn(timer);
+        var commands = new ArrayList<>(List.of("/first", " ", "/", "/  ", "second", "last"));
+        var values = new HashMap<String, String>();
+        List<String> calls = new ArrayList<>();
+        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getServer).thenReturn(server);
+            bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+            doAnswer(call -> {
+                String line = call.getArgument(1);
+                calls.add(line);
+                if (line.equals("second") && calls.size() == 2) throw new IllegalStateException("temporary");
+                return true;
+            }).when(server).dispatchCommand(eq(console), anyString());
+            assertThrows(CompletionException.class, () -> misc.executeConsoleCommandsAsync("Known", commands,
+                    values, false, null, state, "reward/0").toCompletableFuture().join());
+            assertEquals(List.of("first", "second"), calls);
+            assertEquals(5, saved.size()); // snapshot and four completed slots
+            var checkpoint = saved.getLast();
+            var restored = ctor.newInstance(checkpoint.getReplayProgress(), checkpoint.getReplayRegistryFingerprints(), false);
+            consumer.invoke(restored, (java.util.function.Consumer<Reward.ReplayCheckpoint>) saved::add);
+            commands.clear();
+            misc.executeConsoleCommandsAsync("Known", commands, checkpoint.getPlaceholders(), false, null, restored, "reward/0")
+                    .toCompletableFuture().join();
+            assertEquals(List.of("first", "second", "second", "last"), calls);
+            assertEquals(7, saved.size());
+        }
+    }
     @Test void configuredListReplayResumesOnlyFailedCommandWithMissingIdentity() throws Exception {
         var ctor = Reward.ReplayState.class.getDeclaredConstructor(Map.class, Map.class, boolean.class);
         ctor.setAccessible(true);
