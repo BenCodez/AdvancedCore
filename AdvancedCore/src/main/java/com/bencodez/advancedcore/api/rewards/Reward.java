@@ -376,8 +376,10 @@ public class Reward {
 				// completes. Bind the parent's registry first so that child checkpoint
 				// cannot later be resumed against a shifted parent ordinal.
 				replayState.setRegistryFingerprint(replayKey, registryFingerprint);
+				replayState.commandOrigins.put(injectionKey, new CommandOrigin(getRewardName(), inject.getPath(), null));
 				return continueAfterThrownCommand(replayState,
-						invokeInjectionAsync(inject, user, placeholders, replayState, injectionKey, occurrenceId, eligibilityOptions));
+						invokeInjectionAsync(inject, user, placeholders, replayState, injectionKey, occurrenceId, eligibilityOptions))
+						.whenComplete((value, failure) -> replayState.commandOrigins.remove(injectionKey));
 			})
 					.thenCompose(result -> {
 						if (inject.isAddAsPlaceholder() && result != null) addPlaceholder(inject, result, placeholders);
@@ -613,6 +615,35 @@ public class Reward {
 		return selected;
 	}
 
+	/** A random choice dispatches a singleton. Its configured position is not the replay cursor. */
+	public static String replayRandomCommand(HashMap<String, String> placeholders, List<String> commands,
+			java.util.function.IntSupplier selector) {
+		if (hasReplayCommandSnapshot(placeholders, "console") && !hasReplaySelection(placeholders)) {
+			// Old snapshots may have only the frozen command. Do not roll a new position for them.
+			return null;
+		}
+		ReplayState state = currentReplayState();
+		String key = currentReplayKey();
+		String selected = replaySelection(placeholders, () -> {
+			int index = selector.getAsInt();
+			String command = commands.get(index);
+			if (state != null && key != null) {
+				recordReplayMetadata(placeholders, state, replaySequenceKey(REPLAY_COMMAND_PREFIX, key, "console")
+						+ "_choice", Integer.toString(index + 1));
+			}
+			return command;
+		});
+		if (state != null && key != null) {
+			String position = replayMetadata(placeholders, state,
+					replaySequenceKey(REPLAY_COMMAND_PREFIX, key, "console") + "_choice");
+			if (position != null && position.matches("[1-9][0-9]{0,9}")) {
+				state.commandOrigins.computeIfPresent(key, (ignored, origin) ->
+						new CommandOrigin(origin.reward(), origin.path(), position));
+			}
+		}
+		return selected;
+	}
+
 	/** Returns whether the active injection already persisted a selected branch. */
 	public static boolean hasReplaySelection(HashMap<String, String> placeholders) {
 		String activeKey = ACTIVE_REPLAY_KEY.get();
@@ -671,7 +702,7 @@ public class Reward {
 				String command = expandedCommands.get(index);
 				int commandIndex = index;
 				sequence = sequence.thenCompose(ignored -> collectThrownCommand(plugin, replayState, thrown,
-						dispatch.apply(command, commandIndex)));
+						activeKey, lane, commandIndex, dispatch.apply(command, commandIndex)));
 			}
 			return failWithThrownCommand(sequence, thrown);
 		}
@@ -722,7 +753,7 @@ public class Reward {
 			int completedCount = index + 1;
 			int commandIndex = index;
 			sequence = sequence.thenCompose(ignored -> collectThrownCommand(plugin, replayState, thrown,
-					dispatch.apply(command, commandIndex))).thenCompose(ignored -> {
+					activeKey, lane, commandIndex, dispatch.apply(command, commandIndex))).thenCompose(ignored -> {
 				recordReplayMetadata(placeholders, replayState, storageKey, String.valueOf(completedCount));
 				return replayState == null ? CompletableFuture.completedFuture(null)
 						: replayState.persistCheckpointAsync(plugin, placeholders);
@@ -738,15 +769,39 @@ public class Reward {
 	 * stop both.
 	 */
 	private static CompletionStage<Void> collectThrownCommand(AdvancedCorePlugin plugin, ReplayState replayState,
-			AtomicReference<Throwable> thrown, CompletionStage<Void> dispatched) {
-		if (replayState == null || replayState.hasCheckpointConsumer()) return dispatched;
+			AtomicReference<Throwable> thrown, String key, String lane, int index, CompletionStage<Void> dispatched) {
+		if (replayState == null) return dispatched;
 		return dispatched.exceptionallyCompose(failure -> {
+			boolean queued = replayState.hasCheckpointConsumer();
 			Throwable cause = thrownCommand(failure);
-			if (cause == null) return CompletableFuture.failedFuture(failure);
-			plugin.getLogger().warning("A reward command failed; continuing with the rest of the reward: " + cause);
+			boolean resume = !queued && cause != null;
+			try {
+				// Keep the diagnostic independent of command text, exception messages and replay keys.
+				CommandOrigin origin = key == null ? null : replayState.commandOrigins.get(key);
+				String location = origin == null ? "unbound" : origin.reward() + "." + origin.path();
+				String position = origin == null ? "#" + (index + 1) : origin.position(index);
+				Throwable detail = failure;
+				while (detail instanceof java.util.concurrent.CompletionException && detail.getCause() != null) {
+					detail = detail.getCause();
+				}
+				plugin.getLogger().warning("Reward command failed at " + location + " ("
+						+ ("player".equals(lane) ? "player" : "console") + " command " + position
+						+ ", " + (queued ? "queued" : "live") + ", " + detail.getClass().getSimpleName() + "). "
+						+ (resume ? "Continuing with the rest of the reward." : "Stopping this command sequence."));
+			} catch (RuntimeException loggingFailure) {
+				// A broken log handler must not change delivery or mask the dispatch failure.
+			}
+			if (!resume) return CompletableFuture.failedFuture(failure);
 			if (!thrown.compareAndSet(null, cause) && thrown.get() != cause) thrown.get().addSuppressed(cause);
 			return CompletableFuture.completedFuture(null);
 		});
+	}
+
+	private record CommandOrigin(String reward, String path, String choice) {
+		String position(int index) {
+			if (!"RandomCommand".equals(path)) return "#" + (index + 1);
+			return choice == null ? "(position unknown)" : "#" + choice;
+		}
 	}
 
 	private static CompletionStage<Void> failWithThrownCommand(CompletionStage<Void> sequence,
@@ -1203,6 +1258,9 @@ public class Reward {
 
 	/** Internal shared state passed through nested async reward dispatch. */
 	public static final class ReplayState {
+		// Execution-local only. Nested async injections can overlap, so use their existing keys.
+		private final java.util.concurrent.ConcurrentMap<String, CommandOrigin> commandOrigins =
+				new java.util.concurrent.ConcurrentHashMap<>();
 		private final HashMap<String, Integer> completed = new HashMap<>();
 		private final HashMap<String, String> registryFingerprints = new HashMap<>();
 		private final HashMap<String, String> replayMetadata = new HashMap<>();
@@ -2277,6 +2335,7 @@ public class Reward {
 		if (getName().equalsIgnoreCase("examplebasic") || getName().equalsIgnoreCase("exampleadvanced")) {
 			return;
 		}
+		plugin.getRewardHandler().getRewardValidator().checkCommands(getRewardName(), getConfig().getConfigData());
 		for (RequirementInject inject : plugin.getRewardHandler().getInjectedRequirements()) {
 			inject.validate(this, getConfig().getConfigData());
 		}
