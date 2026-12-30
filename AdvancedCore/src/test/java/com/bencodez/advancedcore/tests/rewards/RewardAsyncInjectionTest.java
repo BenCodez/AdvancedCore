@@ -3108,6 +3108,71 @@ class RewardAsyncInjectionTest {
 	}
 
 	@Test
+	void rewardValidationIdentifiesScalarAndLegacyCommandPaths() {
+		data.set("Command", " ");
+		data.set("NumberCommand.Command", "");
+		data.set("RandomCommand", List.of("say valid", ""));
+		data.set("Commands.Console", List.of("/"));
+		data.set("Commands.Player", List.of(" "));
+		reward.validate();
+		for (String path : List.of("Command", "NumberCommand.Command", "RandomCommand[2]",
+				"Commands.Console[1]", "Commands.Player[1]")) {
+			verify(plugin.getLogger()).warning(org.mockito.ArgumentMatchers.startsWith(
+					"RewardValidator: Empty command at AsyncReward." + path + "."));
+		}
+	}
+
+	@Test
+	void failedRewardReportsTheOriginalPositionWithoutCommandTextAndPreservesTheCause() {
+		var error = new IllegalStateException("private argument");
+		var calls = new ArrayList<String>();
+		handler.getInjectedRewards().add(new RewardInject("Commands") {
+			@Override public boolean supportsAsyncRequest() { return true; }
+			@Override public Object onRewardRequest(Reward r, AdvancedCoreUser u, ConfigurationSection section,
+					HashMap<String, String> values) { throw new AssertionError(); }
+			@Override public CompletionStage<Object> onRewardRequestAsync(Reward r, AdvancedCoreUser u,
+					ConfigurationSection section, HashMap<String, String> values) {
+				List<String> commands = List.of("first", "private command", "last");
+				return Reward.replayCommandSequence(plugin, values, "console", commands, commands, (line, index) -> {
+					calls.add(line);
+					return index == 1 ? CompletableFuture.failedFuture(error) : CompletableFuture.completedFuture(null);
+				}).thenApply(ignored -> null);
+			}
+		});
+		var failure = assertThrows(java.util.concurrent.CompletionException.class,
+				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
+		assertEquals(List.of("first", "private command"), calls);
+		Throwable root = failure;
+		while (root.getCause() != null) root = root.getCause();
+		assertSame(error, root);
+		verify(plugin.getLogger()).warning("Reward command failed at AsyncReward.Commands "
+				+ "(console command #2, live, IllegalStateException). Stopping this command sequence.");
+	}
+
+	@Test
+	void queuedFailureReportsRewardInsteadOfReplayKeyAndStopsAtTheFailedSlot() {
+		Player player = mock(Player.class);
+		when(user.getPlayer()).thenReturn(player);
+		when(user.getPlayerName()).thenReturn("Queued");
+		when(user.getUUID()).thenReturn(UUID.randomUUID().toString());
+		when(plugin.getTimer()).thenReturn(handler.getDelayedTimer());
+		var options = new RewardOptions();
+		options.setAsyncReplayKey("private-replay-key");
+		options.setAsyncReplayCheckpointConsumer(ignored -> { });
+		var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+		var error = new org.bukkit.command.CommandException("private details");
+		handler.getInjectedRewards().add(recording("Commands", calls, CompletableFuture.failedFuture(error)));
+		handler.getInjectedRewards().add(recording("Points", calls, null));
+
+		var failure = assertThrows(CompletionException.class,
+				() -> reward.giveRewardUserAsync(user, new HashMap<>(), options).toCompletableFuture().join());
+		assertEquals(List.of("broken"), calls);
+		assertEquals(0, findCheckpoint(failure).getCompletedInjectionCount());
+		verify(plugin.getLogger()).warning("Reward command failed at AsyncReward.Commands "
+				+ "(console command #1, queued, CommandException). Stopping this command sequence.");
+	}
+
+	@Test
 	void liveRewardGivesTheRestAndStillReportsACommandThatThrew() {
 		List<String> given = new java.util.concurrent.CopyOnWriteArrayList<>();
 		Throwable broken = new org.bukkit.command.CommandException("Unhandled exception");
@@ -3118,6 +3183,8 @@ class RewardAsyncInjectionTest {
 				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
 
 		assertEquals(List.of("broken", "next", "Points"), given);
+		verify(plugin.getLogger()).warning("Reward command failed at AsyncReward.Commands "
+				+ "(console command #1, live, CommandException). Continuing with the rest of the reward.");
 		Reward.RewardReplayFailure reported = assertInstanceOf(Reward.RewardReplayFailure.class, failure.getCause());
 		assertEquals(broken, reported.getCause(), "the caller must not see a partly failed reward as delivered");
 		assertEquals(2, reported.getCompletedInjectionCount(), "nothing is left to give again");

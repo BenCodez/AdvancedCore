@@ -124,6 +124,25 @@ public class RewardServicesTest {
 	}
 
 	@Test
+	public void inlineEmptyCommandsWarnOnEachValidationPassWithoutChangingTheList() throws Exception {
+		YamlConfiguration yaml = new YamlConfiguration();
+		yaml.loadFromString("EverySiteReward:\n  Commands: ['say keep', '', '  ', '/ ', '%dynamic%']\n");
+		DirectlyDefinedReward direct = mock(DirectlyDefinedReward.class);
+		when(direct.getPath()).thenReturn("EverySiteReward");
+		when(direct.getFullPath()).thenReturn("EverySiteReward");
+		when(direct.getFileData()).thenReturn(yaml);
+		handler.addDirectlyDefined(direct);
+		handler.checkSubRewards();
+		handler.checkSubRewards();
+		for (int index : List.of(2, 3, 4)) {
+			verify(logger, org.mockito.Mockito.times(2)).warning("RewardValidator: Empty command at EverySiteReward.Commands["
+					+ index + "]. Remove the blank entry or supply a command (list positions start at 1).");
+		}
+		org.mockito.Mockito.verifyNoMoreInteractions(logger);
+		assertEquals(List.of("say keep", "", "  ", "/ ", "%dynamic%"), yaml.getStringList("EverySiteReward.Commands"));
+	}
+
+	@Test
 	public void subRewardResolverStopsRecursiveDiscovery() {
 		DirectlyDefinedReward root = mock(DirectlyDefinedReward.class);
 		when(root.getFullPath()).thenReturn("Root");

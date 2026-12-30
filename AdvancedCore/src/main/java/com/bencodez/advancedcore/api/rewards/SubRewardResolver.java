@@ -56,6 +56,14 @@ public class SubRewardResolver {
 			return;
 		}
 		try {
+			// File roots already pass through Reward.validate(). Inline and nested
+			// definitions are discovered here on both enable and reload.
+			if (!(direct instanceof RewardFileDefinedReward)) {
+				var source = direct.getFileData();
+				if (source != null) {
+					handler.getRewardValidator().checkCommands(path, source.getConfigurationSection(direct.getPath()));
+				}
+			}
 			for (RewardInject inject : handler.getInjectedRewards()) {
 				for (SubDirectlyDefinedReward sub : inject.subRewards(direct)) {
 					String subPath = sub.getFullPath();
