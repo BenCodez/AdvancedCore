@@ -324,8 +324,8 @@ public final class RewardCommands {
 				if (list.isEmpty() && !hasPendingReplayWork(placeholders)) {
 					return CompletableFuture.completedFuture(null);
 				}
-                String command = Reward.replaySelection(placeholders,
-                        () -> list.get(ThreadLocalRandom.current().nextInt(list.size())));
+                String command = Reward.replayRandomCommand(placeholders, list,
+                        () -> ThreadLocalRandom.current().nextInt(list.size()));
                 return MiscUtils.getInstance().executeConsoleCommandsAsync(user.getPlayerName(), command, placeholders)
                         .thenApply(ignored -> null);
             }

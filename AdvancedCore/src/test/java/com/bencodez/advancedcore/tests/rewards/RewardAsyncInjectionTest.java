@@ -3150,6 +3150,30 @@ class RewardAsyncInjectionTest {
 	}
 
 	@Test
+	void failedRandomCommandReportsSelectedPositionInsteadOfSingletonCursor() {
+		handler.getInjectedRewards().add(new RewardInject("RandomCommand") {
+			@Override public boolean supportsAsyncRequest() { return true; }
+			@Override public Object onRewardRequest(Reward r, AdvancedCoreUser u, ConfigurationSection config,
+					HashMap<String, String> values) { throw new AssertionError(); }
+			@Override public CompletionStage<Object> onRewardRequestAsync(Reward r, AdvancedCoreUser u,
+					ConfigurationSection config, HashMap<String, String> values) {
+				String selected = Reward.replayRandomCommand(values, List.of("first", "second"), () -> 1);
+				assertEquals("second", selected);
+				assertEquals(selected, Reward.replayRandomCommand(values, List.of(), () -> {
+					throw new AssertionError("existing selection must not reroll");
+				}));
+				return Reward.replayCommandSequence(plugin, values, "console", List.of(selected), List.of(selected),
+						(command, index) -> CompletableFuture.failedFuture(new IllegalStateException("temporary")))
+						.thenApply(ignored -> null);
+			}
+		});
+		assertThrows(CompletionException.class,
+				() -> reward.giveInjectedRewardsAsync(user, new HashMap<>()).toCompletableFuture().join());
+		verify(plugin.getLogger()).warning("Reward command failed at AsyncReward.RandomCommand "
+				+ "(console command #2, live, IllegalStateException). Stopping this command sequence.");
+	}
+
+	@Test
 	void queuedFailureReportsRewardInsteadOfReplayKeyAndStopsAtTheFailedSlot() {
 		Player player = mock(Player.class);
 		when(user.getPlayer()).thenReturn(player);
