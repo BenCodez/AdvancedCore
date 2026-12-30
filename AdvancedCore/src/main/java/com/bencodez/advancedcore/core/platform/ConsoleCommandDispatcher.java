@@ -10,15 +10,21 @@ public final class ConsoleCommandDispatcher {
         this.platform = Objects.requireNonNull(platform, "platform");
     }
 
+    /** Keep the original arguments and remove only the command prefix. */
+    public static String renderLine(String command) {
+        String line = command != null && command.startsWith("/") ? command.substring(1) : command;
+        return line == null || line.trim().isBlank() ? null : line;
+    }
+
     /**
      * Removes exactly one leading slash, then preserves the legacy stagger rule:
      * only a positive delay with staggering enabled uses the delayed scheduler.
-     * Input has already been rendered by the caller. Null/empty lines are not
-     * filtered here; native dispatch retains responsibility for rejecting them.
+     * Skip blank expansions because native dispatch may assume a command label.
      * Returning from this method does not mean the command has executed.
      */
     public void dispatch(String command, long delaySeconds, boolean stagger) {
-        String line = command != null && command.startsWith("/") ? command.substring(1) : command;
+        String line = renderLine(command);
+        if (line == null) return;
         Runnable dispatch = () -> platform.dispatchConsoleCommand(line);
         if (stagger && delaySeconds > 0) {
             platform.scheduler().runServerLater(dispatch, delaySeconds);

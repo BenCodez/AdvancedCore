@@ -227,7 +227,8 @@ public class MiscUtils {
 			String cmd = PlaceholderUtils.replaceJavascriptOnly(player, command);
 			cmd = PlaceholderUtils.replacePlaceHolder(cmd, placeholders);
 			cmd = PlaceholderUtils.replacePlaceHolders(player, cmd);
-			final String finalCommand = stripLeadingSlash(cmd);
+			final String finalCommand = ConsoleCommandDispatcher.renderLine(cmd);
+			if (finalCommand == null) return;
 
 			plugin.debug("Executing console command: " + command);
 			plugin.getBukkitScheduler().executeOrScheduleSync(plugin, new Runnable() {
@@ -286,7 +287,7 @@ public class MiscUtils {
 			return Reward.replayCommandSequence(plugin, placeholders, "console", templates, commands,
 					(cmd, ignoredIndex) -> {
 						plugin.debug("Executing console command: " + cmd);
-						return runConsoleCommandAsync(stripLeadingSlash(cmd), 0, false, false, eligibilityGuard);
+						return runConsoleCommandAsync(cmd, 0, false, false, eligibilityGuard);
 					});
 		} catch (Throwable failure) {
 			return CompletableFuture.failedFuture(failure);
@@ -325,7 +326,7 @@ public class MiscUtils {
 			return Reward.replayCommandSequence(plugin, placeholders, "console", templates, commands, replayState, replayKey,
 					(command, index) -> {
 						plugin.debug("Executing console command: " + command);
-						return runConsoleCommandAsync(stripLeadingSlash(command), index > 0 ? 1 : 0,
+						return runConsoleCommandAsync(command, index > 0 ? 1 : 0,
 								stagger && index > 0, stagger || index == 0, eligibilityGuard);
 					});
 		} catch (Throwable failure) {
@@ -629,8 +630,12 @@ public class MiscUtils {
 	 * runnable before it can execute, so a task delayed past shutdown cannot run
 	 * after a failed replay has already been retried.
 	 */
-	private CompletionStage<Void> runConsoleCommandAsync(String command, int delay, boolean hasDelay,
+	private CompletionStage<Void> runConsoleCommandAsync(String rendered, int delay, boolean hasDelay,
 			boolean scheduleAsTask, AdvancedCoreUser.PlayerEligibilityGuard eligibilityGuard) {
+		// Keep blank slots in the replay snapshot. Completing this slot advances
+		// its original cursor without dispatching it or renumbering later commands.
+		String command = ConsoleCommandDispatcher.renderLine(rendered);
+		if (command == null) return CompletableFuture.completedFuture(null);
 		CompletableFuture<Void> completion = new CompletableFuture<>();
 		AtomicBoolean claimed = new AtomicBoolean();
 		Runnable finalDispatch = () -> {
@@ -685,13 +690,6 @@ public class MiscUtils {
 			}
 		});
 		return completion;
-	}
-
-	private String stripLeadingSlash(String command) {
-		if (command != null && command.startsWith("/")) {
-			return command.substring(1);
-		}
-		return command;
 	}
 
 	public void setBlockMeta(Block block, String str, Object value) {

@@ -114,10 +114,9 @@ public class MiscUtilsTest {
 	}
 
 	@Test
-	public void asyncConsoleCommandPreservesAnEmptyPlaceholderExpansion() {
+	public void asyncConsoleCommandSkipsAnEmptyPlaceholderExpansion() {
 		Server server = mock(Server.class);
 		ConsoleCommandSender console = mock(ConsoleCommandSender.class);
-		ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
 		HashMap<String, String> placeholders = new HashMap<>();
 		placeholders.put("command", "");
 
@@ -128,10 +127,9 @@ public class MiscUtilsTest {
 
 			java.util.concurrent.CompletionStage<Void> completion = miscUtils.executeConsoleCommandsAsync("Ben",
 					"%command%", placeholders);
-			verify(scheduler).executeOrScheduleSync(eq(plugin), task.capture());
-			task.getValue().run();
 			completion.toCompletableFuture().join();
-			verify(server).dispatchCommand(console, "");
+			verify(scheduler, never()).executeOrScheduleSync(eq(plugin), any(Runnable.class));
+			verify(server, never()).dispatchCommand(eq(console), any());
 		}
 	}
 
