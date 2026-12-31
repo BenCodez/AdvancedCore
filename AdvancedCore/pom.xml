@@ -103,10 +103,13 @@
                             <filters>
                                 <!-- JavascriptPlaceholderBinder only parses scripts with Rhino. Nashorn runs them.
                                      Keep the parser and the classes Java loads to verify it, not the script
-                                     runtime. PackagedArtifactTest compares it with the complete library. -->
+                                     runtime. PackagedArtifactTest compares it with the complete library.
+                                     VotingPlugin removes unused code from this JAR again and refuses
+                                     references to missing classes, so keep the classes they mention. -->
                                 <filter>
                                     <artifact>org.mozilla:rhino</artifact>
                                     <includes>
+                                        <include>org/mozilla/javascript/AbstractEcmaObjectOperations*.class</include>
                                         <include>org/mozilla/javascript/Accessor*.class</include>
                                         <include>org/mozilla/javascript/BaseFunction*.class</include>
                                         <include>org/mozilla/javascript/BuiltInSlot*.class</include>
@@ -118,16 +121,22 @@
                                         <include>org/mozilla/javascript/DecompilerFlag*.class</include>
                                         <include>org/mozilla/javascript/DefaultErrorReporter*.class</include>
                                         <include>org/mozilla/javascript/EcmaError*.class</include>
+                                        <include>org/mozilla/javascript/EmbeddedSlotMap*.class</include>
                                         <include>org/mozilla/javascript/ErrorReporter*.class</include>
                                         <include>org/mozilla/javascript/Evaluator*.class</include>
                                         <include>org/mozilla/javascript/ExternalArrayData*.class</include>
                                         <include>org/mozilla/javascript/Function*.class</include>
+                                        <include>org/mozilla/javascript/HashSlotMap*.class</include>
                                         <include>org/mozilla/javascript/ImporterTopLevel*.class</include>
+                                        <include>org/mozilla/javascript/IteratorLikeIterable*.class</include>
                                         <include>org/mozilla/javascript/JavaScriptException*.class</include>
+                                        <include>org/mozilla/javascript/JavaSerializationPolicy*.class</include>
                                         <include>org/mozilla/javascript/Kit*.class</include>
+                                        <include>org/mozilla/javascript/LockAwareSlotMap*.class</include>
                                         <include>org/mozilla/javascript/NativeArray*.class</include>
                                         <include>org/mozilla/javascript/NativeBigInt*.class</include>
                                         <include>org/mozilla/javascript/NativeBoolean*.class</include>
+                                        <include>org/mozilla/javascript/NativeIterator*.class</include>
                                         <include>org/mozilla/javascript/NativeNumber*.class</include>
                                         <include>org/mozilla/javascript/NativeObject*.class</include>
                                         <include>org/mozilla/javascript/NativeString*.class</include>
@@ -141,17 +150,20 @@
                                         <include>org/mozilla/javascript/Slot*.class</include>
                                         <include>org/mozilla/javascript/StackStyle*.class</include>
                                         <include>org/mozilla/javascript/Symbol*.class</include>
+                                        <include>org/mozilla/javascript/ThreadSafe*.class</include>
                                         <include>org/mozilla/javascript/Token*.class</include>
                                         <include>org/mozilla/javascript/TopLevel*.class</include>
                                         <include>org/mozilla/javascript/Undefined*.class</include>
+                                        <include>org/mozilla/javascript/UnhandledRejectionTracker*.class</include>
                                         <include>org/mozilla/javascript/UniqueTag*.class</include>
                                         <include>org/mozilla/javascript/WrappedException*.class</include>
+                                        <include>org/mozilla/javascript/Wrapper*.class</include>
                                         <include>org/mozilla/javascript/ast/**</include>
                                         <include>org/mozilla/javascript/config/**</include>
                                         <include>org/mozilla/javascript/debug/**</include>
                                         <include>org/mozilla/javascript/resources/**</include>
                                         <include>org/mozilla/javascript/xml/**</include>
-                                        <include>org/mozilla/classfile/ClassFileWriter$ClassFileFormatException.class</include>
+                                        <include>org/mozilla/classfile/**</include>
                                     </includes>
                                 </filter>
                                 <filter>

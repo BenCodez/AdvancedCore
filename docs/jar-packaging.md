@@ -20,6 +20,8 @@ Shade filter therefore lists the parser and the classes Java loads to verify it,
 leaves out the interpreter, compiler and script objects. `PackagedArtifactTest`
 compares the packaged parser with the complete library. After a Rhino update, add any
 class that this test reports as missing. Do not replace the list with `minimizeJar`.
+VotingPlugin removes unused code from this JAR again and its build refuses references
+to missing classes, so the list also keeps the classes that the parser only mentions.
 
 The package phase runs `PackagedArtifactTest` after shading. It verifies the
 actual minimized JAR contains its required classes and relocations. VotingPlugin
