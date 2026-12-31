@@ -5,13 +5,19 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.jar.JarFile;
 
 import org.bukkit.entity.Entity;
@@ -39,6 +45,9 @@ public class PackagedArtifactTest {
             assertNull(artifact.getEntry("com/tcoded/folialib/FoliaLib.class"));
             assertNull(artifact.getEntry("com/zaxxer/hikari/HikariDataSource.class"));
             assertNull(artifact.getEntry("org/mozilla/javascript/Context.class"));
+            assertTrue(artifact.stream().noneMatch(entry -> entry.getName().startsWith("org/jetbrains/annotations/")
+                            || entry.getName().startsWith("org/intellij/lang/annotations/")),
+                    "Compile-time annotations should not be embedded");
             assertTrue(artifact.getManifest() != null);
             assertTrue(!"true".equalsIgnoreCase(
                     artifact.getManifest().getMainAttributes().getValue("Multi-Release")),
@@ -56,6 +65,83 @@ public class PackagedArtifactTest {
         }
         System.out.printf("AdvancedCore packaged artifact: %,d bytes; required classes and relocations retained%n",
                 Files.size(artifactPath));
+    }
+
+    /** The test classpath has the complete Rhino library, the packaged JAR only its parser. */
+    @Test
+    void packagedScriptParserMatchesTheCompleteLibrary() throws Exception {
+        Path artifactPath = packagedJar();
+        String binder = "com.bencodez.advancedcore.api.javascript.JavascriptPlaceholderBinder";
+        try (JarFile artifact = new JarFile(artifactPath.toFile());
+                URLClassLoader loader = new URLClassLoader(new URL[] { artifactPath.toUri().toURL() },
+                        getClass().getClassLoader()) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        // Never fall back to the complete library.
+                        if (!name.startsWith("com.bencodez.") && !name.startsWith("org.mozilla."))
+                            return super.loadClass(name, resolve);
+                        synchronized (getClassLoadingLock(name)) {
+                            Class<?> loaded = findLoadedClass(name);
+                            return loaded == null ? findClass(name) : loaded;
+                        }
+                    }
+                }) {
+            assertNull(artifact.getEntry("com/bencodez/advancedcore/rhino/Interpreter.class"));
+            assertNull(artifact.getEntry("com/bencodez/advancedcore/rhino/optimizer/Codegen.class"));
+            String rhino = "com/bencodez/advancedcore/rhino/";
+            List<String> parser = new ArrayList<>(List.of("Parser", "TokenStream", "CompilerEnvirons", "Context",
+                    "ScriptRuntime", "Kit", "Node", "Token", "RhinoException", "EvaluatorException", "EcmaError"));
+            artifact.stream().map(entry -> entry.getName())
+                    .filter(name -> name.startsWith(rhino + "ast/") && name.endsWith(".class"))
+                    .forEach(name -> parser.add(name.substring(rhino.length(), name.length() - 6)));
+            assertTrue(parser.size() > 80);
+            for (String type : parser) {
+                // Initialization verifies the class, which loads the types its methods assign.
+                assertEquals(loader, Class.forName((rhino + type).replace('/', '.'), true, loader).getClassLoader());
+            }
+
+            Class<?> complete = Class.forName(binder);
+            Class<?> packaged = loader.loadClass(binder);
+            assertEquals(loader, packaged.getClassLoader());
+            int accepted = 0;
+            for (String script : SCRIPTS) {
+                String expected = bind(complete, script);
+                assertEquals(expected, bind(packaged, script), script);
+                if (!expected.startsWith("rejected")) accepted++;
+            }
+            assertTrue(accepted >= 18 && accepted < SCRIPTS.size(), "Accepted scripts: " + accepted);
+        }
+    }
+
+    private static final List<String> SCRIPTS = List.of(
+            "%n% >= 5 && 10 % 3 == 1", "'%v%' == \"x\"", "/^%v%[0-9]+$/gi.test('q')", "`${1 + %n%} %v%`",
+            "/* %v% */ 1", "var o = {a: %n%, 'b': [1.5e3, 0x1F, 0b11, 0o17, 10n, .5]}; o.a",
+            "(function f(a, b) { try { throw a } catch (e) { return e } finally { b++ } })(%n%, 2)",
+            "let g = (x) => x ** 2; const [p, q] = [%n%, 1]; g(p) + q",
+            "for (var i = 0; i < %n%; i++) { switch (i) { case 1: continue; default: break } }",
+            "do { var k = typeof %n%; delete k.z } while (false); for (var y in {}) {} for (let w of []) {}",
+            "function* z() { yield %n% } label: while (true) { break label } new Date().getTime() ? 1 : 2",
+            "var {a, b: [c], ...d} = {a: %n%}; ({a, ['x' + 1]: 2, get q() { return 1 }, set q(v) {}})",
+            "if (%n% > 1) 'yes'; else if (!%n%) { 'no' } else void 0",
+            "a?.b ?? %n%; a ||= 1; x = y = %n%; x >>>= 2; ~x; -x; +x; x-- - --x",
+            "'use strict'; function s(a, ...r) { return this.%n% }",
+            "Bukkit.getPlayer(\"%v%\").hasPermission('x') && %n%.toString(16)",
+            "tag`x${%n%}y`; \"\\u0041\\x41\\101\"; 010; 1_000; <a>{%n%}</a>", "with (%n%) { var x = 1 }",
+            "%n% +", "'%v%", "/%v%", "`%v%", "if (%n%", "var 1a = %n%", "return %n%; }", "/%v%/zz", "({a: %n%, a b})",
+            "'use strict'; with (%n%) {}", "\"\\u00zz\" + %n%", "let x; let x = %n%", "1.e+ %n%", "0b2 + %n%",
+            "class A { b( %n%", "break; %n%", "for (;; %n%", "x => { %n%", "%n% = 1 = 2", "/* %n%", "({get a(x) { %n% }})");
+
+    private static String bind(Class<?> binder, String script) throws Exception {
+        var bind = binder.getDeclaredMethod("bind", String.class, Function.class, BiConsumer.class);
+        bind.setAccessible(true);
+        Function<String, String> values = token -> token.equals("%v%") ? "a'b/c`" : token.equals("%n%") ? "7" : token;
+        Map<String, Object> bindings = new TreeMap<>();
+        try {
+            return bind.invoke(null, script, values, (BiConsumer<String, Object>) bindings::put) + " " + bindings;
+        } catch (InvocationTargetException rejected) {
+            assertEquals(IllegalArgumentException.class, rejected.getCause().getClass(), script);
+            return "rejected: " + rejected.getCause().getMessage();
+        }
     }
 
     @Test
