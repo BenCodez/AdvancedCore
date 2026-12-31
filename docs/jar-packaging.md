@@ -13,7 +13,13 @@ existing `com.bencodez.simpleapi.*` relocated package names.
 
 Gson is declared as `provided`: AdvancedCore compiles against API signatures
 that contain Gson types, while the supported server/proxy platforms supply it.
-Rhino remains bundled and relocated for the JavaScript feature.
+Rhino remains bundled and relocated for the JavaScript feature, but only its parser.
+`JavascriptPlaceholderBinder` uses the parser to see whether a placeholder is in
+code, a string, a regular expression or a comment. Nashorn runs the scripts. The
+Shade filter therefore lists the parser and the classes Java loads to verify it, and
+leaves out the interpreter, compiler and script objects. `PackagedArtifactTest`
+compares the packaged parser with the complete library. After a Rhino update, add any
+class that this test reports as missing. Do not replace the list with `minimizeJar`.
 
 The package phase runs `PackagedArtifactTest` after shading. It verifies the
 actual minimized JAR contains its required classes and relocations. VotingPlugin
@@ -35,11 +41,14 @@ dependency `META-INF/maven/**/pom.xml` and `pom.properties` descriptions
 are also omitted; service files, version fallbacks, licenses, native resources,
 and deployed plugin metadata remain.
 
-Checker Framework and JSpecify annotation implementation packages are filtered
+Checker Framework, JSpecify, JetBrains and IntelliJ annotation packages are filtered
 from the shaded JAR, rather than changing the Java dependency graph or published
 method signatures. If an external consumer compiles directly against those
 annotation types, it must declare the separate annotation dependency; that
 source-compatibility edge remains a review consideration.
+
+Classes are compiled without local variable tables. Only debuggers use them. Stack
+traces keep file names and line numbers.
 
 Use `mvn -B -f AdvancedCore/pom.xml clean package` and check both
 `PackagedArtifactTest` and VotingPlugin's packaged producer-compatibility test
