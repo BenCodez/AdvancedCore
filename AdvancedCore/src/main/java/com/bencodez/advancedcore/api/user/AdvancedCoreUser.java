@@ -568,6 +568,17 @@ public class AdvancedCoreUser {
 	}
 
 	/**
+	 * Prepares {@link #persistedReplayCompletion} for a shutdown worker that can run
+	 * after the server has closed the plugin JAR. Calling this loads the class now.
+	 * The snapshot itself is still taken each time the returned callback runs.
+	 */
+	public static java.util.function.Supplier<CompletionStage<Void>> preparePersistedReplayCompletion(
+			AdvancedCorePlugin plugin) {
+		java.util.Objects.requireNonNull(plugin, "plugin");
+		return () -> persistedReplayCompletion(plugin);
+	}
+
+	/**
 	 * User data fetch mode for this user.
 	 * 
 	 * @return the user data fetch mode
