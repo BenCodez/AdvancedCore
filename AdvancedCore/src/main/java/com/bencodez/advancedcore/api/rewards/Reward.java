@@ -40,6 +40,7 @@ import com.bencodez.advancedcore.api.item.ItemBuilder;
 import com.bencodez.advancedcore.api.rewards.injected.RewardInject;
 import com.bencodez.advancedcore.api.rewards.injectedrequirement.RequirementInject;
 import com.bencodez.advancedcore.api.user.AdvancedCoreUser;
+import com.bencodez.advancedcore.api.user.UserDataLoadingException;
 import com.bencodez.advancedcore.listeners.PlayerRewardEvent;
 import com.bencodez.simpleapi.file.annotation.AnnotationHandler;
 
@@ -50,6 +51,9 @@ import lombok.Setter;
  * The Class Reward.
  */
 public class Reward {
+	/** A points change can unload the data again while a reward waits, so allow more than one load. */
+	private static final int USER_DATA_LOAD_ATTEMPTS = 5;
+
 	private static final ThreadLocal<ReplayState> ACTIVE_REPLAY_STATE = new ThreadLocal<>();
 	private static final ThreadLocal<String> ACTIVE_REPLAY_KEY = new ThreadLocal<>();
 	private static final ThreadLocal<String> ACTIVE_REPLAY_OCCURRENCE_ID = new ThreadLocal<>();
@@ -2104,7 +2108,18 @@ public class Reward {
 			return;
 		}
 
-		HashMap<String, String> placeholders = prepareRewardUser(user, phs);
+		HashMap<String, String> placeholders;
+		try {
+			placeholders = prepareRewardUser(user, phs);
+		} catch (UserDataLoadingException loading) {
+			// Nothing was given yet. The asynchronous path waits for the player's data.
+			Consumer<Throwable> observer = effectiveOptions.getAsyncFailureObserver();
+			giveRewardUserAsync(user, phs, effectiveOptions).exceptionally(failure -> {
+				logRewardUserFailure(failure, observer);
+				return null;
+			});
+			return;
+		}
 		if (placeholders == null) {
 			return;
 		}
@@ -2164,7 +2179,7 @@ public class Reward {
 		}
 		CompletionStage<Void> given = requestOnServerThread(user,
 				() -> prepareAndGiveRewardUserAsync(user, placeholders, deliveryOptions, replayState, stableReplayKey,
-						stableOccurrenceId, registryFingerprint, !orderedRewards.isEmpty()));
+						stableOccurrenceId, registryFingerprint, !orderedRewards.isEmpty(), USER_DATA_LOAD_ATTEMPTS));
 		// Before the deferral below, so a reward that moved to the queue is not reported as failed.
 		if (outermost) given = replayState.reportCommandFailure(given, placeholders);
 		return given.exceptionallyCompose(failure -> {
@@ -2184,10 +2199,16 @@ public class Reward {
 
 	private CompletionStage<Void> prepareAndGiveRewardUserAsync(AdvancedCoreUser user, HashMap<String, String> phs,
 			RewardOptions rewardOptions, ReplayState replayState, String replayKey, String occurrenceId,
-			String registryFingerprint, boolean hasInjections) {
+			String registryFingerprint, boolean hasInjections, int loadAttempts) {
 		final HashMap<String, String> placeholders;
 		try {
 			placeholders = prepareRewardUser(user, phs);
+		} catch (UserDataLoadingException loading) {
+			// Only placeholders were read so far, so preparing again cannot repeat an effect.
+			if (loadAttempts <= 0) return CompletableFuture.failedFuture(loading);
+			return loadUserData(user).thenCompose(ignored -> requestOnServerThread(user,
+					() -> prepareAndGiveRewardUserAsync(user, phs, rewardOptions, replayState, replayKey,
+							occurrenceId, registryFingerprint, hasInjections, loadAttempts - 1)));
 		} catch (Throwable throwable) {
 			return CompletableFuture.failedFuture(throwable);
 		}
@@ -2202,6 +2223,24 @@ public class Reward {
 		return giveInjectedRewardsAsync(user, placeholders, rewardOptions.getCompletedAsyncInjections(), replayState,
 				replayKey, occurrenceId, rewardOptions)
 				.thenRun(() -> plugin.debug("Gave " + user.getPlayerName() + " reward " + name));
+	}
+
+	/** Loads the player's data on the storage worker, never on the server thread. */
+	private CompletionStage<Void> loadUserData(AdvancedCoreUser user) {
+		CompletableFuture<Void> loaded = new CompletableFuture<>();
+		try {
+			plugin.getUserManager().getDataManager().getTimer().execute(() -> {
+				try {
+					user.cache();
+					loaded.complete(null);
+				} catch (Throwable failure) {
+					loaded.completeExceptionally(failure);
+				}
+			});
+		} catch (RuntimeException rejected) {
+			loaded.completeExceptionally(rejected);
+		}
+		return loaded;
 	}
 
 	private static boolean hasPersistedReplayCheckpoint(RewardOptions options) {
