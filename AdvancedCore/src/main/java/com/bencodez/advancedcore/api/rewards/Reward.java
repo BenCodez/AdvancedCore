@@ -2240,7 +2240,8 @@ public class Reward {
 		} catch (RuntimeException rejected) {
 			loaded.completeExceptionally(rejected);
 		}
-		return loaded;
+		// Shutdown can discard a queued load. After the timeout a late load cannot continue the reward.
+		return loaded.orTimeout(getServerThreadDispatchTimeoutMillis(), TimeUnit.MILLISECONDS);
 	}
 
 	private static boolean hasPersistedReplayCheckpoint(RewardOptions options) {

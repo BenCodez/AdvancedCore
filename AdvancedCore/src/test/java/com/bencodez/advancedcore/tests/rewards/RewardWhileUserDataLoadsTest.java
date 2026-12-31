@@ -15,7 +15,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
@@ -48,6 +50,7 @@ class RewardWhileUserDataLoadsTest {
 	private final List<Runnable> storageWork = new ArrayList<>();
 	private final List<String> given = new ArrayList<>();
 	private ScheduledExecutorService storage;
+	private long timeoutMillis = 30_000;
 
 	@TempDir
 	File tempDir;
@@ -94,7 +97,12 @@ class RewardWhileUserDataLoadsTest {
 
 		YamlConfiguration configuration = new YamlConfiguration();
 		data = configuration.createSection("Reward");
-		reward = new Reward("AsyncReward", data);
+		reward = new Reward("AsyncReward", data) {
+			@Override
+			protected long getServerThreadDispatchTimeoutMillis() {
+				return timeoutMillis;
+			}
+		};
 		try {
 			java.lang.reflect.Field pluginField = Reward.class.getDeclaredField("plugin");
 			pluginField.setAccessible(true);
@@ -187,6 +195,17 @@ class RewardWhileUserDataLoadsTest {
 		while (!storageWork.isEmpty()) storageWork.remove(0).run();
 		assertThrows(CompletionException.class, result::join);
 		assertEquals(5, loads.get());
+		assertEquals(List.of(), given);
+	}
+
+	@Test
+	void aLoadDiscardedAtShutdownEndsTheWait() {
+		unavailableReads.set(1);
+		timeoutMillis = 50;
+		CompletableFuture<Void> result = give();
+		assertThrows(ExecutionException.class, () -> result.get(10, TimeUnit.SECONDS));
+
+		storageWork.remove(0).run();
 		assertEquals(List.of(), given);
 	}
 
