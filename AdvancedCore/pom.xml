@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.bencodez</groupId>
     <artifactId>advancedcore</artifactId>
-    <version>3.8.3-SNAPSHOT</version>
+    <version>3.8.3</version>
     <packaging>jar</packaging>
     <name>AdvancedCore</name>
     <properties>
@@ -247,7 +247,7 @@
             <groupId>com.bencodez</groupId>
             <artifactId>simpleapi</artifactId>
             <!-- Shared SQL lifecycle and delayed entity scheduling support. -->
-            <version>1.0.3-SNAPSHOT</version>
+            <version>1.0.3</version>
             <scope>compile</scope>
             <exclusions>
                 <exclusion>
