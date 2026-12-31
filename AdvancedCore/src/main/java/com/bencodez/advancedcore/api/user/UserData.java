@@ -320,8 +320,7 @@ public class UserData {
 		HashMap<String, DataValue> published = mode.allowUserCache() && cache != null
 				? cache.snapshotIfPublished() : null;
 		if (published != null) return published;
-		throw new IllegalStateException(
-				"Shared user data is still loading; defer this read until cache population completes");
+		throw new UserDataLoadingException();
 	}
 
 	private boolean mustDeferSharedStorageAccess() {
@@ -666,8 +665,7 @@ public class UserData {
 		}
 		UserDataCache cache = manager.getPublishedCache(java.util.UUID.fromString(user.getUUID()));
 		if (cache == null) {
-			throw new IllegalStateException(
-					"Shared user data is still loading; defer this read until cache population completes");
+			throw new UserDataLoadingException();
 		}
 		return cache;
 	}
