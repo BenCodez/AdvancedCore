@@ -13,6 +13,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.LongSupplier;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.concurrent.Executor;
 
 import org.bukkit.Bukkit;
@@ -66,10 +67,13 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
             new java.util.concurrent.atomic.AtomicReference<>();
 
     private final FullInventoryHandler shutdownInventory;
+    // Prepared while the plugin JAR is open. The retirement workers can run after it closes.
+    private final Supplier<CompletionStage<Void>> persistedReplayCompletion;
     private boolean overflowPrepared;
 
     public BukkitRuntimePlatform(AdvancedCorePlugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
+        persistedReplayCompletion = AdvancedCoreUser.preparePersistedReplayCompletion(plugin);
         rewardHandler = plugin.getRewardHandler();
         // Capture identities before consumer unload changes handler/manager fields.
         var owners = new IdentityHashMap<ScheduledExecutorService, Boolean>();
@@ -339,7 +343,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
         try {
             Objects.requireNonNull(getUserStorageTimer(), "user storage timer").execute(() -> {
                 try {
-                    CompletionStage<Void> replay = AdvancedCoreUser.persistedReplayCompletion(plugin);
+                    CompletionStage<Void> replay = persistedReplayCompletion.get();
                     if (replay.toCompletableFuture().isDone()) {
                         replay.toCompletableFuture().join();
                         completeDeferredUserStorageRetirement(result, preparationFailure);
@@ -591,7 +595,7 @@ public final class BukkitRuntimePlatform implements RuntimePlatform {
                 // Without a manager there is no worker barrier to run the
                 // snapshot. This existing daemon owner-close worker can drain
                 // callbacks without waiting on the lifecycle caller.
-                AdvancedCoreUser.persistedReplayCompletion(plugin).toCompletableFuture().join();
+                persistedReplayCompletion.get().toCompletableFuture().join();
                 closeCurrentUserStorageOwner(admission);
                 completion.complete(null);
             }
